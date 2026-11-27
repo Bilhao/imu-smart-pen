@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Arduino build artifacts
+build/
+*.hex
+*.elf
+*.bin
+
+# Dados temporários / logs
+escrita_*.csv
+*.log
+*.tmp
+
+# Descomente abaixo se não quiser versionar os CSVs brutos ou modelos gerados no Git
+# dados/brutos/
+# modelos/
+# resultados/
+
+# IDEs e Sistema Operacional
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

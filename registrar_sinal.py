@@ -1,13 +1,21 @@
+"""
+Gravador de Sinais Brutos IMU (Laboratório) — usa LeitorSerialIMU em thread dedicada
+e timestamps reais `t:<micros>` do Arduino para gravar CSVs sem perda de amostras.
+"""
+
+import argparse
 import csv
 import glob
 import os
+import threading
 import time
 from collections import deque
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
-import serial
+
+from imu_pipeline import PASTA_DADOS_BRUTOS, AmostraIMU, LeitorSerialIMU
 
 # Desativa atalhos padrão do Matplotlib para liberar A-Z sem fechar a janela
 for _k in (
@@ -31,28 +39,11 @@ for _k in (
     if _k in mpl.rcParams:
         mpl.rcParams[_k] = []
 
-PORTA = "COM10"
-BAUD = 115200
+PORTA_PADRAO = "COM10"
+BAUD_PADRAO = 115200
 JANELA = 800            # ~2 segundos a 400 Hz
 FPS_PLOT = 30.0
-PASTA_SAIDA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dados", "brutos")
-
-
-def ler_amostra(linha: str) -> tuple[float, float, float, float, float, float] | None:
-    if "ax:" not in linha or "gx:" not in linha:
-        return None
-    try:
-        pares = dict(item.split(":") for item in linha.split("\t"))
-        return (
-            float(pares["ax"]),
-            float(pares["ay"]),
-            float(pares["az"]),
-            float(pares["gx"]),
-            float(pares["gy"]),
-            float(pares["gz"]),
-        )
-    except (ValueError, KeyError):
-        return None
+PASTA_SAIDA = PASTA_DADOS_BRUTOS
 
 
 def proximo_caminho(rotulo: str) -> str:
@@ -70,11 +61,12 @@ def proximo_caminho(rotulo: str) -> str:
 
 def salvar_csv(caminho: str, linhas: list[tuple[float, float, float, float, float, float, float, int]]) -> None:
     os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    t0 = linhas[0][0]
     with open(caminho, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["t_s", "ax", "ay", "az", "gx", "gy", "gz", "marca"])
         for t, ax, ay, az, gx, gy, gz, marca in linhas:
-            w.writerow([f"{t:.6f}", f"{ax:.4f}", f"{ay:.4f}", f"{az:.4f}", f"{gx:.2f}", f"{gy:.2f}", f"{gz:.2f}", marca])
+            w.writerow([f"{t - t0:.6f}", f"{ax:.4f}", f"{ay:.4f}", f"{az:.4f}", f"{gx:.2f}", f"{gy:.2f}", f"{gz:.2f}", marca])
 
 
 def contar_gravacoes() -> dict[str, int]:
@@ -89,36 +81,45 @@ def contar_gravacoes() -> dict[str, int]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Gravador de sinais brutos IMU (400 Hz sem bloqueio)")
+    parser.add_argument("--porta", default=PORTA_PADRAO)
+    parser.add_argument("--baud", type=int, default=BAUD_PADRAO)
+    args = parser.parse_args()
+
     os.makedirs(PASTA_SAIDA, exist_ok=True)
-    ser = serial.Serial(PORTA, BAUD, timeout=0.05)
+    leitor = LeitorSerialIMU(args.porta, args.baud)
+    leitor.iniciar()
 
     try:
-        print("Aguardando dados do Arduino...")
-        t_wait = time.perf_counter()
-        while time.perf_counter() - t_wait < 8.0:
-            if ser.in_waiting:
-                linha = ser.readline().decode("utf-8", errors="ignore").strip()
-                if ler_amostra(linha) is not None:
-                    break
-            else:
-                time.sleep(0.01)
-        ser.reset_input_buffer()
-        print(f"Conectado! Os arquivos brutos serão salvos em:\n  {PASTA_SAIDA}\n")
+        print(f"Aguardando dados do Arduino em {args.porta}...")
+        leitor.aguardar_primeira_amostra(timeout=8.0)
+        leitor.limpar_buffers()
+        ts_modo = "MCU micros()" if leitor.usa_timestamp_mcu else "PC fallback"
+        print(f"Conectado! (ts: {ts_modo}) Os arquivos brutos serão salvos em:\n  {PASTA_SAIDA}\n")
 
         dados = {k: deque([0.0] * JANELA, maxlen=JANELA) for k in ("ax", "ay", "az", "gx", "gy", "gz", "std_ax")}
+        buf_lock = threading.Lock()
 
         estado = {
             "rotulo": "A",
             "gravando": False,
-            "t_ini": 0.0,
             "buffer": [],
             "marcar_prox": False,
             "ultimo_arquivo": None,
         }
 
+        def on_amostra_serial(am: AmostraIMU) -> None:
+            with buf_lock:
+                if estado["gravando"]:
+                    marca = 1 if estado["marcar_prox"] else 0
+                    estado["marcar_prox"] = False
+                    estado["buffer"].append((am.t_s, am.ax, am.ay, am.az, am.gx, am.gy, am.gz, marca))
+
+        leitor.definir_callback(on_amostra_serial)
+
         plt.ion()
         fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(12, 8), sharex=True)
-        fig.canvas.manager.set_window_title("Gravador de Sinais Brutos IMU (Laboratório)")
+        fig.canvas.manager.set_window_title("Gravador de Sinais Brutos IMU (Thread 400Hz)")
 
         linhas_acc = {k: ax1.plot(dados[k], label=k, lw=1.2)[0] for k in ("ax", "ay", "az")}
         ax1.set_ylim(-2.5, 2.5)
@@ -142,11 +143,13 @@ def main() -> None:
         def atualizar_titulo(extra: str = "") -> None:
             cont = contar_gravacoes()
             resumo = " ".join(f"{k}:{v}" for k, v in sorted(cont.items())) or "nenhum arquivo ainda"
+            fs_now = leitor.taxa_hz_estimada
+            ts_tag = "MCU" if leitor.usa_timestamp_mcu else "PC!"
             if estado["gravando"]:
-                status = f"● GRAVANDO [{estado['rotulo']}] — ESPAÇO para salvar | ENTER marca evento | ESC cancela"
+                status = f"● GRAVANDO [{estado['rotulo']}] ({fs_now:.0f} Hz {ts_tag}) — ESPAÇO salva | ENTER marca | ESC cancela"
                 cor = "#c5221f"
             else:
-                status = f"PRONTO — Rótulo atual: [{estado['rotulo']}] | ESPAÇO: gravar | A-Z: letra | F1:AR F2:PAPEL F3:TOQUE"
+                status = f"PRONTO [{estado['rotulo']}] ({fs_now:.0f} Hz {ts_tag}) | ESPAÇO: gravar | A-Z | F1:AR F2:PAPEL F3:TOQUE"
                 cor = "#1a73e8"
             ax1.set_title(f"{status}\nSalvos: {resumo}" + (f"  |  {extra}" if extra else ""), color=cor, fontsize=9.5)
 
@@ -157,15 +160,16 @@ def main() -> None:
 
             if k == " ":
                 if not estado["gravando"]:
-                    estado["buffer"] = []
-                    estado["t_ini"] = time.perf_counter()
-                    estado["gravando"] = True
-                    estado["marcar_prox"] = False
+                    with buf_lock:
+                        estado["buffer"] = []
+                        estado["marcar_prox"] = False
+                        estado["gravando"] = True
                     atualizar_titulo()
                     print(f">> Gravando [{estado['rotulo']}]...")
                 else:
-                    estado["gravando"] = False
-                    buf = estado["buffer"]
+                    with buf_lock:
+                        estado["gravando"] = False
+                        buf = list(estado["buffer"])
                     if len(buf) < 10:
                         atualizar_titulo("Muito curto, descartado")
                         print("<< Descartado (poucas amostras).")
@@ -180,12 +184,14 @@ def main() -> None:
                     print(f"<< Salvo {nome} | {len(buf)} amostras | {dur:.2f}s | {fs:.1f} Hz")
 
             elif k == "enter" and estado["gravando"]:
-                estado["marcar_prox"] = True
+                with buf_lock:
+                    estado["marcar_prox"] = True
                 print("   [MARCA registrada]")
 
             elif k == "escape" and estado["gravando"]:
-                estado["gravando"] = False
-                estado["buffer"] = []
+                with buf_lock:
+                    estado["gravando"] = False
+                    estado["buffer"] = []
                 atualizar_titulo("Gravação cancelada")
                 print("<< Gravação cancelada.")
 
@@ -202,61 +208,42 @@ def main() -> None:
                 if k == "f1":
                     estado["rotulo"] = "AR"
                     atualizar_titulo()
-                    print("Rótulo: AR (caneta no ar)")
                 elif k == "f2":
                     estado["rotulo"] = "PAPEL"
                     atualizar_titulo()
-                    print("Rótulo: PAPEL (caneta encostada no papel)")
                 elif k == "f3":
                     estado["rotulo"] = "TOQUE"
                     atualizar_titulo()
-                    print("Rótulo: TOQUE (ar -> encosta -> escreve -> levanta)")
                 elif len(k) == 1 and k.isalnum():
                     estado["rotulo"] = k.upper()
                     atualizar_titulo()
-                    print(f"Rótulo: {estado['rotulo']}")
 
         fig.canvas.mpl_connect("key_press_event", on_key)
         atualizar_titulo()
 
         print("Controles (clique na janela do gráfico):")
-        print("  F1        -> rótulo AR (testar caneta no ar)")
-        print("  F2        -> rótulo PAPEL (testar caneta apoiada/parada no papel)")
-        print("  F3        -> rótulo TOQUE (ar -> encosta -> escreve -> levanta; use ENTER para marcar toques)")
-        print("  A-Z / 0-9 -> rótulo da letra (ex.: A, B, C, O)")
+        print("  F1/F2/F3  -> rótulos AR / PAPEL / TOQUE")
+        print("  A-Z / 0-9 -> rótulo da letra")
         print("  ESPAÇO    -> iniciar / parar e salvar CSV bruto")
-        print("  BACKSPACE -> apagar o último CSV salvo")
-        print("  ESC       -> cancelar gravação atual\n")
+        print("  BACKSPACE -> apagar último CSV salvo | ESC -> cancelar\n")
 
         ultimo_plot = 0.0
         intervalo_plot = 1.0 / FPS_PLOT
+        ultimo_titulo = 0.0
         janela_std = deque([0.0] * 40, maxlen=40)
 
         while plt.fignum_exists(fig.number):
-            novos = False
-            while ser.in_waiting:
-                linha = ser.readline().decode("utf-8", errors="ignore").strip()
-                vals = ler_amostra(linha)
-                if vals is None:
-                    continue
-                t_now = time.perf_counter()
-                ax, ay, az, gx, gy, gz = vals
-                novos = True
-
-                dados["ax"].append(ax)
-                dados["ay"].append(ay)
-                dados["az"].append(az)
-                dados["gx"].append(gx)
-                dados["gy"].append(gy)
-                dados["gz"].append(gz)
-
-                janela_std.append(ax)
+            lote = leitor.drenar()
+            novos = bool(lote)
+            for am in lote:
+                dados["ax"].append(am.ax)
+                dados["ay"].append(am.ay)
+                dados["az"].append(am.az)
+                dados["gx"].append(am.gx)
+                dados["gy"].append(am.gy)
+                dados["gz"].append(am.gz)
+                janela_std.append(am.ax)
                 dados["std_ax"].append(float(np.std(janela_std)))
-
-                if estado["gravando"]:
-                    marca = 1 if estado["marcar_prox"] else 0
-                    estado["marcar_prox"] = False
-                    estado["buffer"].append((t_now - estado["t_ini"], ax, ay, az, gx, gy, gz, marca))
 
             agora = time.perf_counter()
             if agora - ultimo_plot >= intervalo_plot:
@@ -266,6 +253,9 @@ def main() -> None:
                     for k, ln in linhas_gyr.items():
                         ln.set_ydata(dados[k])
                     linha_std_ax.set_ydata(dados["std_ax"])
+                if agora - ultimo_titulo >= 0.5:
+                    atualizar_titulo()
+                    ultimo_titulo = agora
                 fig.canvas.draw_idle()
                 fig.canvas.flush_events()
                 ultimo_plot = agora
@@ -275,8 +265,8 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        if ser.is_open:
-            ser.close()
+        leitor.definir_callback(None)
+        leitor.fechar()
         plt.close("all")
 
 

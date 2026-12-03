@@ -114,6 +114,7 @@ void setup() {
 
 void loop() {
   if (fastIMU.accelerationAvailable() && fastIMU.gyroscopeAvailable()) {
+    unsigned long ts_us = micros();
     float ax, ay, az;
     float gx, gy, gz;
 
@@ -124,8 +125,9 @@ void loop() {
     gy -= offsetGY;
     gz -= offsetGZ;
 
-    char buf[96];
+    char buf[120];
     int n = 0;
+    n += sprintf(buf + n, "t:%lu\t", ts_us);
     n += sprintf(buf + n, "ax:"); n += appendFloat(buf + n, ax, 4); buf[n++] = '\t';
     n += sprintf(buf + n, "ay:"); n += appendFloat(buf + n, ay, 4); buf[n++] = '\t';
     n += sprintf(buf + n, "az:"); n += appendFloat(buf + n, az, 4); buf[n++] = '\t';

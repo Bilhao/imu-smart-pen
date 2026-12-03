@@ -58,8 +58,11 @@ KRR_GAMMA_MULT = 1.5
 KRR_REG = 0.03
 LIMIAR_CONFIANCA_DIST = 1.15
 
-# Pesos por canal para assinatura 6D [a_lin_world(3), g_world(3)]
-PESO_ACCEL_6D = 0.35
+# Pesos por canal e geometria temporal para o DTW
+PESO_ACCEL_6D = 0.35            # Aceleração linear tem peso menor que giroscópio (1.0)
+PESO_DERIV_GYRO = 0.30          # Derivative DTW: aceleração angular destaca cantos e inversões
+RAMPA_FIM_TRACO = 1.15          # Rampa 0.85 -> 1.15: valoriza o terço final (desambigua D/P, C/G, B/R)
+PESO_ALINHAMENTO_DIRETO = 0.08  # 92% DTW elástico + 8% distância direta (preserva proporção temporal)
 
 # Ângulos de data augmentation físico (rotação em torno do eixo vertical / pegada) em graus
 AUG_ANGULOS_GRAUS = (-12.0, -6.0, 6.0, 12.0)
@@ -561,9 +564,25 @@ def gerar_augmentations_assinatura(
 
 
 def preparar_para_dtw(assinatura: np.ndarray) -> np.ndarray:
-    """Aplica pesos por grupo de canais (giroscópio 1.0 > acelerômetro 0.35)."""
+    """
+    Prepara a assinatura World-6D para o DTW combinando:
+      1. Ponderação física: giroscópio (1.0) > acelerômetro linear (0.35).
+      2. Derivative DTW (aceleração angular d(omega)/du normalizada, peso 0.30) para capturar
+         inflexões agudas e mudanças de direção (ex.: J vs D, P vs D, B vs R).
+      3. Rampa temporal linear (0.85 -> 1.15, média 1.0) dando maior peso ao terço final
+         onde pares com início idêntico (D/P, C/G/O/U, E/F, B/R) divergem.
+    """
     s = suavizar_media_movel(assinatura, k=SUAVIZACAO_ASSINATURA) if SUAVIZACAO_ASSINATURA > 1 else assinatura
-    return np.hstack([s[:, 0:3] * PESO_ACCEL_6D, s[:, 3:6]])
+    u = np.linspace(0.0, 1.0, len(s))
+    rampa = ((2.0 - RAMPA_FIM_TRACO) + 2.0 * (RAMPA_FIM_TRACO - 1.0) * u)[:, None]
+
+    if PESO_DERIV_GYRO > 0.0 and s.shape[1] >= 6:
+        dg = np.gradient(s[:, 3:6], axis=0)
+        dg = dg / (float(np.sqrt(np.mean(np.sum(dg ** 2, axis=1)))) + 1e-6)
+        canais = np.hstack([s[:, 0:3] * PESO_ACCEL_6D, s[:, 3:6], dg * PESO_DERIV_GYRO])
+    else:
+        canais = np.hstack([s[:, 0:3] * PESO_ACCEL_6D, s[:, 3:6]])
+    return canais * rampa
 
 
 # =============================================================================
@@ -606,7 +625,13 @@ def dtw_lote(seq_ref: np.ndarray, seqs_arr: np.ndarray, banda: int = BANDA_DTW) 
     arr_sq = np.sum(arr32 * arr32, axis=2)[:, None, :]
     dots = np.matmul(arr32, ref32.T).transpose(0, 2, 1)
     dist_sq = np.maximum(ref_sq + arr_sq - 2.0 * dots, 0.0)
-    custo_flat = np.sqrt(dist_sq).reshape(b_size, n * m)
+    custo_mat = np.sqrt(dist_sq)
+    if PESO_ALINHAMENTO_DIRETO > 0.0 and n == m:
+        idx_diag = np.arange(n)
+        d_direta = np.mean(custo_mat[:, idx_diag, idx_diag], axis=1).astype(float)
+    else:
+        d_direta = None
+    custo_flat = custo_mat.reshape(b_size, n * m)
 
     w = max(banda, abs(n - m))
     plano = _obter_plano_antidiagonal(n, m, w)
@@ -625,7 +650,10 @@ def dtw_lote(seq_ref: np.ndarray, seqs_arr: np.ndarray, banda: int = BANDA_DTW) 
         prev2, prev1, curr = prev1, curr, prev2
         curr.fill(inf)
 
-    return (prev1[:, n] / float(max(n, m))).astype(float)
+    d_dtw = (prev1[:, n] / float(max(n, m))).astype(float)
+    if d_direta is not None:
+        return (1.0 - PESO_ALINHAMENTO_DIRETO) * d_dtw + PESO_ALINHAMENTO_DIRETO * d_direta
+    return d_dtw
 
 
 class ClassificadorCaneta:
@@ -676,7 +704,11 @@ class ClassificadorCaneta:
 
     def _fingerprint_templates(self, templates: dict[str, list[np.ndarray]]) -> str:
         h = hashlib.sha256()
-        cfg = f"{VERSAO_CACHE}|aug={self.usar_augmentation}|pa={PESO_ACCEL_6D}|b={BANDA_DTW}|s={SUAVIZACAO_ASSINATURA}"
+        cfg = (
+            f"{VERSAO_CACHE}|aug={self.usar_augmentation}|pa={PESO_ACCEL_6D}"
+            f"|pd={PESO_DERIV_GYRO}|rf={RAMPA_FIM_TRACO}|eb={PESO_ALINHAMENTO_DIRETO}"
+            f"|b={BANDA_DTW}|s={SUAVIZACAO_ASSINATURA}"
+        )
         h.update(cfg.encode("utf-8"))
         for letra in sorted(k for k, v in templates.items() if v):
             seqs = templates[letra]

@@ -113,7 +113,10 @@ O **DTW multivariado** encontra o alinhamento elástico não-linear ótimo entre
 
 $$D_{\text{DTW}}(P, Q) = \frac{1}{\max(N, M)} \min_{\pi} \sum_{(i, j) \in \pi} \|P_i - Q_j\|_2$$
 
-Na entrada do DTW, aplicamos ponderação física: **peso `1.0` ao giroscópio e `0.35` ao acelerômetro**. A justificativa vem da mecânica de corpos rígidos: a velocidade angular $\vec{\omega}$ é a mesma em qualquer ponto da caneta e reflete diretamente a inclinação/alavanca dos dedos, enquanto a aceleração linear sofre mais influência de vibrações de atrito e da distância do chip até a ponta.
+Na entrada do DTW, aplicamos três refinamentos cinemáticos (`preparar_para_dtw` e `dtw_lote`):
+1. **Ponderação física por transdutor:** peso `1.0` ao giroscópio e `0.35` ao acelerômetro linear (a velocidade angular $\vec{\omega}$ é idêntica em todo o corpo rígido da caneta, enquanto a aceleração linear sofre mais atrito de superfície e efeito de alavanca).
+2. ***Derivative DTW* (aceleração angular $\frac{d\vec{\omega}}{du}$, peso `0.30`):** enfatiza pontos de inflexão e cantos agudos do traço, eliminando confusões como `J ↔ D` e `P ↔ D`.
+3. **Rampa de final de traço (`0.85 → 1.15`) + 8% de alinhamento temporal direto:** valoriza o terço final da escrita (onde letras de início idêntico como `D/P`, `C/G/O/U`, `B/R` e `E/F` divergem) e preserva a proporção relativa de duração entre sub-traços (impedindo que o DTW estique excessivamente o laço curto do `P` até imitar o `D`).
 
 ### 4.2. Kernel Ridge Regression (KRR) sobre Distância DTW
 Em vez de decidir apenas pelo vizinho mais próximo (`1-NN`), transformamos as distâncias DTW em uma matriz de similaridade Gaussiana (RBF):
@@ -141,9 +144,9 @@ Com 26 letras (`159` gravações reais $\times 5 = 795$ sequências), três otim
 ### 5.1. Desempenho nas 26 Letras do Alfabeto (`A–Z`)
 Avaliando os **159 arquivos brutos** gravados cobrindo todas as 26 letras maiúsculas (`6 a 8` exemplos por letra) por validação cruzada *Leave-One-Out* estritamente sem vazamento:
 
-- **World-6D sem *augmentation*:** `152 / 159` (**`95,6%`**)
-- **World-6D com *augmentation* físico (`±6°, ±12°`):** **`156 / 159` (`98,1%`)**
-- **23 das 26 letras atingiram `100,0%` de acerto** (`A, B, C, D, E, F, G, H, I, K, L, M, N, O, Q, R, S, T, V, W, X, Y, Z`), com apenas 3 erros isolados em todo o conjunto (`J_004.csv`, `P_005.csv` e `U_003.csv`).
+- **World-6D + DDTW sem *augmentation*:** `157 / 159` (**`98,7%`**)
+- **World-6D + DDTW com *augmentation* físico (`±6°, ±12°`):** **`158 / 159` (`99,4%`)**
+- **25 das 26 letras atingiram `100,0%` de acerto** (`A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, V, W, X, Y, Z`), restando apenas 1 outlier isolado em todo o conjunto (`U_003.csv`).
 
 ### 5.2. Considerações Biomédicas: *Writer-Dependent* vs. *Writer-Independent*
 Do ponto de vista científico de Bioinstrumentação, este sistema opera no paradigma **dependente do utilizador (*Writer-Dependent*)** — análogo à calibração individual utilizada em próteses mioelétricas (EMG) ou interfaces motoras personalizadas:

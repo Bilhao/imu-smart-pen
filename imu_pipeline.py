@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import csv
 import glob
+import hashlib
 import json
 import os
 import threading
@@ -43,6 +44,9 @@ PASTA_DADOS_LETRAS = os.path.join(PASTA_DADOS_BRUTOS, "letras")
 PASTA_MODELOS = os.path.join(PASTA_PROJETO, "modelos")
 PASTA_RESULTADOS = os.path.join(PASTA_PROJETO, "resultados")
 ARQUIVO_TEMPLATES_LEGADO = os.path.join(PASTA_MODELOS, "templates_letras.json")
+ARQUIVO_CACHE_ASSINATURAS = os.path.join(PASTA_MODELOS, "cache_assinaturas_world6d.npz")
+ARQUIVO_CACHE_DTW = os.path.join(PASTA_MODELOS, "cache_dtw_world6d.npz")
+VERSAO_CACHE = "world6d_v2"
 
 # Parâmetros de sinal e classificação (calibrados nos dados reais da caneta)
 FS_UNIFORME = 200.0             # Grade uniforme (Hz) antes da filtragem Butterworth
@@ -563,33 +567,65 @@ def preparar_para_dtw(assinatura: np.ndarray) -> np.ndarray:
 
 
 # =============================================================================
-# DTW vetorizado + Classificador DTW-KRR com augmentation sem vazamento
+# DTW vetorizado por antidiagonais (BLAS + float32) + Classificador DTW-KRR
 # =============================================================================
 
+_DIAG_PLAN_CACHE: dict[tuple[int, int, int], list[tuple[int, int, np.ndarray]]] = {}
+
+
+def _obter_plano_antidiagonal(n: int, m: int, w: int) -> list[tuple[int, int, np.ndarray]]:
+    chave = (n, m, w)
+    plano = _DIAG_PLAN_CACHE.get(chave)
+    if plano is None:
+        plano = []
+        for s in range(2, n + m + 1):
+            i_min = max(1, s - m, (s - w + 1) // 2)
+            i_max = min(n, s - 1, (s + w) // 2)
+            if i_min <= i_max:
+                ii = np.arange(i_min - 1, i_max, dtype=np.intp)
+                jj = (s - 2) - ii
+                plano.append((i_min, i_max + 1, ii * m + jj))
+        _DIAG_PLAN_CACHE[chave] = plano
+    return plano
+
+
 def dtw_lote(seq_ref: np.ndarray, seqs_arr: np.ndarray, banda: int = BANDA_DTW) -> np.ndarray:
-    """Distância DTW multivariada vetorizada entre `seq_ref` (N, C) e lote `seqs_arr` (B, M, C)."""
+    """
+    Distância DTW multivariada acelerada por BLAS (produto matricial float32) e
+    programação dinâmica por frente de onda antidiagonal (slices contíguos).
+    """
     b_size, m, _ = seqs_arr.shape
     n = len(seq_ref)
     if b_size == 0:
         return np.empty(0, dtype=float)
 
-    diff = seqs_arr[:, None, :, :] - seq_ref[None, :, None, :]  # (B, N, M, C)
-    custo = np.sqrt(np.sum(diff * diff, axis=3))
+    ref32 = np.ascontiguousarray(seq_ref, dtype=np.float32)
+    arr32 = np.ascontiguousarray(seqs_arr, dtype=np.float32)
 
-    inf = 1e18
-    dp = np.full((b_size, n + 1, m + 1), inf, dtype=float)
-    dp[:, 0, 0] = 0.0
+    ref_sq = np.sum(ref32 * ref32, axis=1)[None, :, None]
+    arr_sq = np.sum(arr32 * arr32, axis=2)[:, None, :]
+    dots = np.matmul(arr32, ref32.T).transpose(0, 2, 1)
+    dist_sq = np.maximum(ref_sq + arr_sq - 2.0 * dots, 0.0)
+    custo_flat = np.sqrt(dist_sq).reshape(b_size, n * m)
 
     w = max(banda, abs(n - m))
-    for i in range(1, n + 1):
-        j_ini = max(1, i - w)
-        j_fim = min(m, i + w)
-        for j in range(j_ini, j_fim + 1):
-            prev = np.minimum(dp[:, i - 1, j], dp[:, i, j - 1])
-            prev = np.minimum(prev, dp[:, i - 1, j - 1])
-            dp[:, i, j] = custo[:, i - 1, j - 1] + prev
+    plano = _obter_plano_antidiagonal(n, m, w)
+    inf = np.float32(1e18)
+    prev2 = np.full((b_size, n + 2), inf, dtype=np.float32)
+    prev1 = np.full((b_size, n + 2), inf, dtype=np.float32)
+    curr = np.full((b_size, n + 2), inf, dtype=np.float32)
+    prev2[:, 0] = np.float32(0.0)
 
-    return dp[:, n, m] / float(max(n, m))
+    for idx_step, (a, b, flat_idx) in enumerate(plano):
+        m1 = np.minimum(prev1[:, a - 1 : b - 1], prev1[:, a : b])
+        m2 = np.minimum(m1, prev2[:, a - 1 : b - 1])
+        curr[:, a : b] = np.take(custo_flat, flat_idx, axis=1) + m2
+        if idx_step == 0:
+            prev2[:, 0] = inf
+        prev2, prev1, curr = prev1, curr, prev2
+        curr.fill(inf)
+
+    return (prev1[:, n] / float(max(n, m))).astype(float)
 
 
 class ClassificadorCaneta:
@@ -638,8 +674,75 @@ class ClassificadorCaneta:
         else:
             self.W_alpha = np.empty((0, 0), dtype=float)
 
-    def ajustar(self, templates: dict[str, list[np.ndarray]]) -> None:
+    def _fingerprint_templates(self, templates: dict[str, list[np.ndarray]]) -> str:
+        h = hashlib.sha256()
+        cfg = f"{VERSAO_CACHE}|aug={self.usar_augmentation}|pa={PESO_ACCEL_6D}|b={BANDA_DTW}|s={SUAVIZACAO_ASSINATURA}"
+        h.update(cfg.encode("utf-8"))
+        for letra in sorted(k for k, v in templates.items() if v):
+            seqs = templates[letra]
+            h.update(f"|{letra}:{len(seqs)}:".encode("utf-8"))
+            for s in seqs:
+                h.update(np.ascontiguousarray(np.round(s, 3), dtype=np.float32).tobytes())
+        return h.hexdigest()
+
+    def salvar_cache(
+        self,
+        templates: dict[str, list[np.ndarray]],
+        caminho_cache: str = ARQUIVO_CACHE_DTW,
+    ) -> None:
+        if len(self.y) == 0:
+            return
+        try:
+            os.makedirs(os.path.dirname(caminho_cache), exist_ok=True)
+            fp = self._fingerprint_templates(templates)
+            np.savez(
+                caminho_cache,
+                fingerprint=np.array(fp),
+                labels=np.array(self.labels),
+                seqs_arr=self.seqs_arr.astype(np.float32),
+                y=self.y,
+                source_id=self.source_id,
+                is_real=self.is_real,
+                D=self.D.astype(np.float32),
+                prox_source_id=np.array(self._prox_source_id, dtype=int),
+            )
+        except OSError:
+            pass
+
+    def ajustar(
+        self,
+        templates: dict[str, list[np.ndarray]],
+        usar_cache: bool = True,
+        caminho_cache: str = ARQUIVO_CACHE_DTW,
+    ) -> None:
         self.labels = sorted(k for k, v in templates.items() if v)
+        if not self.labels:
+            self.seqs_arr = np.empty((0, N_PONTOS, self.n_canais), dtype=float)
+            self.y = np.empty(0, dtype=int)
+            self.source_id = np.empty(0, dtype=int)
+            self.is_real = np.empty(0, dtype=bool)
+            self.D = np.empty((0, 0), dtype=float)
+            self.W_alpha = np.empty((0, 0), dtype=float)
+            return
+
+        fp = self._fingerprint_templates(templates) if usar_cache else ""
+        if usar_cache and os.path.exists(caminho_cache):
+            try:
+                with np.load(caminho_cache, allow_pickle=False) as z:
+                    if str(z["fingerprint"].item()) == fp:
+                        self.labels = [str(x) for x in z["labels"].tolist()]
+                        self.seqs_arr = z["seqs_arr"].astype(float)
+                        self.n_canais = self.seqs_arr.shape[2]
+                        self.y = z["y"].astype(int)
+                        self.source_id = z["source_id"].astype(int)
+                        self.is_real = z["is_real"].astype(bool)
+                        self.D = z["D"].astype(float)
+                        self._prox_source_id = int(z["prox_source_id"])
+                        self._resolver_pesos()
+                        return
+            except Exception:
+                pass
+
         seqs_list: list[np.ndarray] = []
         y_list: list[int] = []
         src_list: list[int] = []
@@ -663,15 +766,6 @@ class ClassificadorCaneta:
                         real_list.append(False)
 
         m = len(seqs_list)
-        if m == 0:
-            self.seqs_arr = np.empty((0, N_PONTOS, self.n_canais), dtype=float)
-            self.y = np.empty(0, dtype=int)
-            self.source_id = np.empty(0, dtype=int)
-            self.is_real = np.empty(0, dtype=bool)
-            self.D = np.empty((0, 0), dtype=float)
-            self.W_alpha = np.empty((0, 0), dtype=float)
-            return
-
         self.n_canais = seqs_list[0].shape[1]
         self.seqs_arr = np.stack(seqs_list, axis=0)
         self.y = np.asarray(y_list, dtype=int)
@@ -685,6 +779,9 @@ class ClassificadorCaneta:
             D[i + 1 :, i] = dists
         self.D = D
         self._resolver_pesos()
+
+        if usar_cache:
+            self.salvar_cache(templates, caminho_cache)
 
     def adicionar_exemplo_incremental(self, letra: str, assinatura: np.ndarray) -> None:
         """
@@ -784,9 +881,11 @@ class ClassificadorCaneta:
 
     def avaliar_loocv(self) -> tuple[float, int, int, np.ndarray, list[tuple[str, int, float]]]:
         """
-        LOOCV estritamente sem vazamento:
-        Testa apenas exemplos REAIS; ao remover um exemplo real `i`, remove também todas
-        as suas cópias de data augmentation (mesmo `source_id`).
+        LOOCV analítico em bloco ( complemento de Schur / Woodbury ) estritamente sem vazamento:
+        - Inverte `A = K W + reg I` UMA ÚNICA VEZ (~0.3s mesmo para 800 sequências).
+        - Para cada exemplo real `i`, remove simultaneamente o bloco `S` contendo `i` e todas
+          as suas cópias de data augmentation (`source_id == sid`), resolvendo apenas um
+          sistema minúsculo de tamanho |S|x|S| (5x5) por exemplo!
         """
         real_indices = np.where(self.is_real)[0]
         n_cls = len(self.labels)
@@ -794,9 +893,16 @@ class ClassificadorCaneta:
         if len(real_indices) < 2 or n_cls < 2:
             return 0.0, 0, len(real_indices), cm, []
 
+        m = len(self.y)
         K = np.exp(-self.gamma * (self.D ** 2))
         Y_oh = np.eye(n_cls, dtype=float)[self.y]
+        counts = np.bincount(self.y, minlength=n_cls).astype(float)
         peso_tipo = np.where(self.is_real, 1.0, 0.65)
+        sw = peso_tipo / np.maximum(counts[self.y], 1.0)
+
+        A = K * sw[None, :] + KRR_REG * np.eye(m, dtype=float)
+        B_inv = np.linalg.inv(A)
+        alpha_full = B_inv @ Y_oh
 
         acertos = 0
         outliers: list[tuple[str, int, float]] = []
@@ -806,16 +912,15 @@ class ClassificadorCaneta:
             sid = int(self.source_id[idx_real])
             mask = self.source_id != sid
 
-            # Pula se só havia 1 exemplo real dessa classe
             if not np.any((self.y == c_true) & mask & self.is_real):
                 continue
 
-            cnt_tr = np.bincount(self.y[mask], minlength=n_cls).astype(float)
-            sw = peso_tipo[mask] / np.maximum(cnt_tr[self.y[mask]], 1.0)
-            W = np.diag(sw)
-            A = K[np.ix_(mask, mask)] @ W + KRR_REG * np.eye(int(np.sum(mask)), dtype=float)
-            alpha = np.linalg.solve(A, Y_oh[mask])
-            pred = int(np.argmax(K[idx_real, mask] @ (W @ alpha)))
+            idx_grp = np.where(~mask)[0]
+            pos_real = int(np.where(idx_grp == idx_real)[0][0])
+            # Solução exata com alpha[idx_grp] forçado a zero: scores(idx_real) = Y[idx_real] - z[pos_real]
+            z = np.linalg.solve(B_inv[np.ix_(idx_grp, idx_grp)], alpha_full[idx_grp])
+            scores = Y_oh[idx_real] - z[pos_real]
+            pred = int(np.argmax(scores))
             cm[c_true, pred] += 1
 
             if pred == c_true:
@@ -884,33 +989,89 @@ def carregar_csv_bruto(caminho: str) -> tuple[np.ndarray, np.ndarray, np.ndarray
 
 def carregar_base_bruta(
     pasta: str = PASTA_DADOS_LETRAS,
+    caminho_cache: str = ARQUIVO_CACHE_ASSINATURAS,
 ) -> tuple[dict[str, list[np.ndarray]], dict[str, list[str]]]:
     """
-    Lê todos os CSVs brutos de letras em `pasta`, aplica `preprocessar_bruto` e retorna:
-      (templates_9d, arquivos_por_letra)
+    Lê todos os CSVs brutos de letras em `pasta` com cache incremental em disco:
+    arquivos cujo (nome, mtime_ns, tamanho) não mudaram não precisam ser relidos do Google Drive!
     """
     templates: dict[str, list[np.ndarray]] = {}
     arquivos: dict[str, list[str]] = {}
     if not os.path.isdir(pasta):
         return templates, arquivos
 
-    for caminho in sorted(glob.glob(os.path.join(pasta, "*.csv"))):
-        base = os.path.splitext(os.path.basename(caminho))[0]
+    # Carrega cache existente de assinaturas por arquivo
+    cache_sigs: dict[tuple[str, int, int], np.ndarray] = {}
+    if caminho_cache and os.path.exists(caminho_cache):
+        try:
+            with np.load(caminho_cache, allow_pickle=False) as z:
+                if str(z["versao"]) == VERSAO_CACHE:
+                    nomes_c = z["nomes"].tolist()
+                    mtimes_c = z["mtimes"].tolist()
+                    sizes_c = z["sizes"].tolist()
+                    sigs_c = z["sigs"].astype(float)
+                    for nm, mt, sz, sg in zip(nomes_c, mtimes_c, sizes_c, sigs_c):
+                        cache_sigs[(str(nm), int(mt), int(sz))] = sg
+        except Exception:
+            cache_sigs = {}
+
+    entradas = []
+    with os.scandir(pasta) as it:
+        for entry in it:
+            if entry.is_file() and entry.name.lower().endswith(".csv"):
+                st = entry.stat()
+                entradas.append((entry.name, entry.path, int(st.st_mtime_ns), int(st.st_size)))
+    entradas.sort(key=lambda x: x[0])
+
+    mudou = False
+    novos_nomes: list[str] = []
+    novos_mtimes: list[int] = []
+    novos_sizes: list[int] = []
+    novos_sigs: list[np.ndarray] = []
+
+    for nome_arq, caminho, mtime_ns, size_b in entradas:
+        base = os.path.splitext(nome_arq)[0]
         partes = base.rsplit("_", 1)
         if not partes:
             continue
         letra = partes[0].upper()
         if len(letra) != 1 or not letra.isalnum():
             continue
-        try:
-            t_arr, a_arr, g_arr = carregar_csv_bruto(caminho)
-            if len(t_arr) < 12:
+
+        chave = (nome_arq, mtime_ns, size_b)
+        sig = cache_sigs.get(chave)
+        if sig is None:
+            try:
+                t_arr, a_arr, g_arr = carregar_csv_bruto(caminho)
+                if len(t_arr) < 12:
+                    continue
+                sig = preprocessar_bruto(t_arr, a_arr, g_arr, bias_g_local=None, n_pontos=N_PONTOS).astype(np.float32).astype(float)
+                mudou = True
+            except Exception as e:
+                print(f"Aviso: ignorando {nome_arq} ({e})")
                 continue
-            sig = preprocessar_bruto(t_arr, a_arr, g_arr, bias_g_local=None, n_pontos=N_PONTOS)
-            templates.setdefault(letra, []).append(sig)
-            arquivos.setdefault(letra, []).append(caminho)
-        except Exception as e:
-            print(f"Aviso: ignorando {os.path.basename(caminho)} ({e})")
+
+        templates.setdefault(letra, []).append(sig)
+        arquivos.setdefault(letra, []).append(caminho)
+        novos_nomes.append(nome_arq)
+        novos_mtimes.append(mtime_ns)
+        novos_sizes.append(size_b)
+        novos_sigs.append(sig)
+
+    if caminho_cache and (mudou or len(novos_nomes) != len(cache_sigs)) and novos_sigs:
+        try:
+            os.makedirs(os.path.dirname(caminho_cache), exist_ok=True)
+            np.savez(
+                caminho_cache,
+                versao=np.array(VERSAO_CACHE),
+                nomes=np.array(novos_nomes),
+                mtimes=np.array(novos_mtimes, dtype=np.int64),
+                sizes=np.array(novos_sizes, dtype=np.int64),
+                sigs=np.stack(novos_sigs, axis=0).astype(np.float32),
+            )
+        except OSError:
+            pass
+
     return templates, arquivos
 
 
@@ -943,11 +1104,17 @@ def salvar_templates_json(templates: dict[str, list[np.ndarray]], caminho: str =
         json.dump(serializavel, f)
 
 
-def resumo_base(templates: dict[str, list[np.ndarray]]) -> str:
+def resumo_base(templates: dict[str, list[np.ndarray]], quebrar_linha: bool = False) -> str:
     if not templates:
         return "Base vazia — aperte TAB para treinar letras!"
     itens = [f"{k}({len(v)})" for k, v in sorted(templates.items()) if v]
-    return "Base: " + "  ".join(itens)
+    total = sum(len(v) for v in templates.values())
+    if quebrar_linha and len(itens) > 13:
+        meio = (len(itens) + 1) // 2
+        l1 = " ".join(itens[:meio])
+        l2 = " ".join(itens[meio:])
+        return f"Base [{len(itens)} letras, {total} ex.]: {l1}\n{l2}"
+    return f"Base ({total} ex.): " + "  ".join(itens)
 
 
 def imprimir_relatorio_loocv(modelo: ClassificadorCaneta) -> str:

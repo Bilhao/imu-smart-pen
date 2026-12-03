@@ -120,15 +120,15 @@ def main() -> None:
             return
         print(resumo_base(templates))
 
-    # 1. Avaliação sem augmentation
+    # 1. Avaliação sem augmentation (sem sobrescrever o cache principal com augmentation)
     m_sem = ClassificadorCaneta(usar_augmentation=False)
-    m_sem.ajustar(templates)
+    m_sem.ajustar(templates, usar_cache=False)
     acc_sem, hits_sem, tot_sem, cm_sem, out_sem = m_sem.avaliar_loocv()
 
     if usando_brutos:
-        # 2. Avaliação com augmentation físico
+        # 2. Avaliação com augmentation físico (gera/usa cache_dtw_world6d.npz)
         m_aug = ClassificadorCaneta(usar_augmentation=True)
-        m_aug.ajustar(templates)
+        m_aug.ajustar(templates, usar_cache=True)
         acc_aug, hits_aug, tot_aug, cm_aug, out_aug = m_aug.avaliar_loocv()
 
         print(f"Comparação LOOCV (sem vazamento):")

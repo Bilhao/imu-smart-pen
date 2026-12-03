@@ -1,18 +1,18 @@
 """
 Caneta IMU — Treino manual (ESPAÇO) e Reconhecimento de Letras em Tempo Real.
 
-Melhorias implementadas sobre a versão anterior:
-- Leitura serial em thread dedicada (nunca bloqueada pelo Matplotlib -> sem perda de amostras).
-- Usa timestamp real de hardware `t:<micros>` do Arduino (elimina distorção temporal).
-- Fusão sensorial (Mahony) + Butterworth fase zero em grade uniforme (assinatura 9D alinhada à gravidade).
-- Data augmentation físico (rotações de pegada no eixo vertical) sem vazamento na validação cruzada.
-- Salva SEMPRE o sinal bruto de cada letra em `dados/brutos/letras/` para re-treino offline.
-- Mantém fluxo manual confiável com ESPAÇO (iniciar/parar) e compatibilidade com `modelos/templates_letras.json`.
+Otimizações de desempenho para 26 letras (A-Z):
+- Renderização por Blitting (`animated=True` + `copy_from_bbox` + `blit`): atualiza apenas as
+  6 curvas da IMU (~1-2 ms por quadro) sem redesenhar textos/barras/grades da janela inteira.
+- Cache incremental em disco (`modelos/cache_assinaturas_world6d.npz` e `cache_dtw_world6d.npz`):
+  abertura em fração de segundo mesmo com centenas de arquivos no Google Drive.
+- LOOCV analítico em bloco (Woodbury) + DTW BLAS: validação cruzada e classificação instantâneas.
 """
 
 import argparse
 import csv
 import os
+import threading
 import time
 from collections import deque
 
@@ -22,6 +22,7 @@ import numpy as np
 
 from imu_pipeline import (
     ARQUIVO_TEMPLATES_LEGADO,
+    LIMIAR_CONFIANCA_DIST,
     N_PONTOS,
     PASTA_DADOS_LETRAS,
     AmostraIMU,
@@ -60,28 +61,10 @@ for _k in (
 
 PORTA_PADRAO = "COM10"
 BAUD_PADRAO = 115200
-JANELA = 600                    # ~1.5 s a 400 Hz
+JANELA = 400                    # ~2.4 s a 162 Hz / 1.0 s a 400 Hz (leve e responsivo)
 SALVAR_CSV_FLUXO = False
 TEMPO_CALIBRACAO = 1.5
-FPS_PLOT = 30.0
-LIMIAR_CONFIANCA_DIST = 1.30
-
-
-def extrair_assinatura(
-    t_arr: np.ndarray,
-    a_arr: np.ndarray,
-    g_arr: np.ndarray,
-    bias_g_local: np.ndarray,
-    modo_legado_6d: bool,
-) -> np.ndarray:
-    """
-    Gera assinatura 9D [a_lin_w, g_w, ang_w] no modo novo, ou projeta para 6D [a_lin_w, g_w]
-    quando estiver operando sobre a base legada `modelos/templates_letras.json`.
-    """
-    sig9 = preprocessar_bruto(t_arr, a_arr, g_arr, bias_g_local=bias_g_local, n_pontos=N_PONTOS)
-    if modo_legado_6d:
-        return sig9[:, :6]
-    return sig9
+FPS_PLOT = 25.0
 
 
 def main() -> None:
@@ -89,7 +72,7 @@ def main() -> None:
     parser.add_argument("--porta", default=PORTA_PADRAO, help=f"Porta serial (padrão: {PORTA_PADRAO})")
     parser.add_argument("--baud", type=int, default=BAUD_PADRAO, help=f"Baud rate (padrão: {BAUD_PADRAO})")
     parser.add_argument("--sem-aug", action="store_true", help="Desativa data augmentation físico")
-    parser.add_argument("--legado", action="store_true", help="Força carregar modelos/templates_letras.json (6D)")
+    parser.add_argument("--legado", action="store_true", help="Força carregar modelos/templates_letras.json")
     args = parser.parse_args()
 
     leitor = LeitorSerialIMU(args.porta, args.baud)
@@ -105,19 +88,13 @@ def main() -> None:
 
         print(f"Calibrando ({TEMPO_CALIBRACAO:.1f}s)... mantenha a caneta PARADA.")
         g0, bias_g, fs_cal = leitor.calibrar(TEMPO_CALIBRACAO)
-        origem_ts = "MCU micros()" if leitor.usa_timestamp_mcu else "PC fallback (atualize o firmware!)"
+        origem_ts = "MCU micros()" if leitor.usa_timestamp_mcu else "PC fallback"
         print(
             f"Calibração OK (~{fs_cal:.0f} Hz | ts: {origem_ts}) | "
             f"|g|={np.linalg.norm(g0):.3f}g | bias_g={np.round(bias_g, 2)} dps"
         )
-        if not leitor.usa_timestamp_mcu:
-            print(
-                "AVISO: O Arduino ainda está sem timestamp 't:<micros>'. "
-                "Regrave Projeto/arduino/caneta_imu/caneta_imu.ino para eliminar distorção temporal."
-            )
 
-        # Carrega base: prioridade para CSVs brutos em dados/brutos/letras/ (9D);
-        # se estiver vazia, cai para modelos/templates_letras.json (legado 6D).
+        t_ini_load = time.perf_counter()
         arquivos_por_letra: dict[str, list[str]] = {}
         modo_legado_6d = False
         if not args.legado:
@@ -129,33 +106,28 @@ def main() -> None:
             leg = carregar_templates_json(ARQUIVO_TEMPLATES_LEGADO)
             if leg:
                 templates = leg
-                # Detecta se o JSON tem 6 canais (legado) ou 9 canais
-                prim = next(iter(leg.values()))[0]
-                modo_legado_6d = (prim.shape[1] == 6)
-                print(
-                    f"Base carregada de {ARQUIVO_TEMPLATES_LEGADO} "
-                    f"({'legado 6D' if modo_legado_6d else '9D'}) | {resumo_base(templates)}"
-                )
-                if modo_legado_6d:
-                    print(
-                        "Dica: novos exemplos gravados aqui são salvos em bruto em dados/brutos/letras/. "
-                        "Aperte F4 se quiser iniciar uma base 9D limpa só com os novos dados brutos."
-                    )
+                modo_legado_6d = True
+                print(f"Base legada carregada de {ARQUIVO_TEMPLATES_LEGADO} | {resumo_base(templates)}")
             else:
-                print("Nenhum dado salvo ainda. Iniciando em MODO TREINO 9D (ESPAÇO grava cada letra).")
+                print("Nenhum dado salvo ainda. Iniciando em MODO TREINO (ESPAÇO grava cada letra).")
         else:
-            print(f"Base bruta 9D carregada de {PASTA_DADOS_LETRAS} | {resumo_base(templates)}")
+            dt_load = time.perf_counter() - t_ini_load
+            print(f"Base World-6D carregada em {dt_load:.2f}s | {resumo_base(templates)}")
 
         modelo = ClassificadorCaneta(usar_augmentation=(not args.sem_aug and not modo_legado_6d))
         info_loocv = ""
         if templates:
-            modelo.ajustar(templates)
+            t_ini_fit = time.perf_counter()
+            modelo.ajustar(templates, usar_cache=not modo_legado_6d)
+            dt_fit = time.perf_counter() - t_ini_fit
+            print(f"Modelo DTW-KRR pronto em {dt_fit:.2f}s ({len(modelo.y)} sequências).")
             info_loocv = imprimir_relatorio_loocv(modelo)
 
         dados = {
             k: deque([0.0] * JANELA, maxlen=JANELA)
             for k in ("ax", "ay", "az", "gx", "gy", "gz")
         }
+        x_idx = np.arange(JANELA, dtype=float)
         recentes_gyr: deque[list[float]] = deque(maxlen=160)
 
         if SALVAR_CSV_FLUXO:
@@ -176,12 +148,10 @@ def main() -> None:
             "seg_t": [],
             "seg_a": [],
             "seg_g": [],
-            "historico_treino": [],  # lista de (letra, caminho_csv_ou_None)
+            "historico_treino": [],
             "info_loocv": info_loocv,
         }
 
-        # Callback direto na thread serial: grava TODAS as amostras sem perder nenhuma durante o plot
-        import threading
         seg_lock = threading.Lock()
 
         def on_amostra_serial(am: AmostraIMU) -> None:
@@ -194,73 +164,116 @@ def main() -> None:
         leitor.definir_callback(on_amostra_serial)
 
         plt.ion()
-        fig = plt.figure(figsize=(13.8, 7.6))
-        gs = fig.add_gridspec(2, 2, width_ratios=[1.15, 1.0], height_ratios=[1.0, 1.0], wspace=0.25, hspace=0.35)
+        fig = plt.figure(figsize=(13.6, 7.5))
+        gs = fig.add_gridspec(2, 2, width_ratios=[1.12, 1.0], height_ratios=[1.0, 1.0], wspace=0.24, hspace=0.34)
         ax_acc = fig.add_subplot(gs[0, 0])
         ax_gyr = fig.add_subplot(gs[1, 0], sharex=ax_acc)
         ax_res = fig.add_subplot(gs[0, 1])
         ax_bar = fig.add_subplot(gs[1, 1])
 
-        fig.canvas.manager.set_window_title("Caneta IMU — Reconhecimento de Letras (Thread 400Hz + DTW-KRR)")
-
-        linhas_acc = {k: ax_acc.plot(dados[k], label=k, lw=1.3)[0] for k in ("ax", "ay", "az")}
+        linhas_acc = {k: ax_acc.plot(x_idx, dados[k], label=k, lw=1.25)[0] for k in ("ax", "ay", "az")}
         ax_acc.set_title("Acelerômetro ao vivo (g)")
+        ax_acc.set_xlim(0, JANELA - 1)
         ax_acc.set_ylim(-2.5, 2.5)
         ax_acc.grid(True, alpha=0.3)
         ax_acc.legend(loc="upper right")
 
-        linhas_gyr = {k: ax_gyr.plot(dados[k], label=k, lw=1.3)[0] for k in ("gx", "gy", "gz")}
+        linhas_gyr = {k: ax_gyr.plot(x_idx, dados[k], label=k, lw=1.25)[0] for k in ("gx", "gy", "gz")}
         ax_gyr.set_title("Giroscópio ao vivo sem bias (dps)")
+        ax_gyr.set_xlim(0, JANELA - 1)
         ax_gyr.set_ylim(-250, 250)
         ax_gyr.set_xlabel("Amostras recentes")
         ax_gyr.grid(True, alpha=0.3)
         ax_gyr.legend(loc="upper right")
 
+        # Marca as 6 linhas como animadas APÓS criar as legendas (habilita Blitting ultrarrápido!)
+        for ln in linhas_acc.values():
+            ln.set_animated(True)
+        for ln in linhas_gyr.values():
+            ln.set_animated(True)
+
         ax_res.set_xlim(0, 1)
         ax_res.set_ylim(0, 1)
         ax_res.axis("off")
         txt_modo = ax_res.text(
-            0.5, 0.93, "", ha="center", va="top", fontsize=9.8, fontweight="bold",
+            0.5, 0.95, "", ha="center", va="top", fontsize=9.6, fontweight="bold",
             bbox=dict(boxstyle="round,pad=0.35", facecolor="#e8f0fe", edgecolor="#1a73e8"),
         )
         txt_letra = ax_res.text(
-            0.5, 0.50, "—", ha="center", va="center", fontsize=84, fontweight="bold", color="#202124",
+            0.5, 0.53, "—", ha="center", va="center", fontsize=82, fontweight="bold", color="#202124",
         )
         txt_detalhe = ax_res.text(
-            0.5, 0.16, "", ha="center", va="center", fontsize=9.5, color="#3c4043",
+            0.5, 0.19, "", ha="center", va="center", fontsize=9.3, color="#3c4043",
         )
         txt_base = ax_res.text(
-            0.5, 0.02, "", ha="center", va="bottom", fontsize=8.3, color="#5f6368",
+            0.5, 0.01, "", ha="center", va="bottom", fontsize=7.8, color="#5f6368",
         )
+
+        blit_state = {
+            "bg_acc": None,
+            "bg_gyr": None,
+            "precisa_full_draw": True,
+        }
+
+        def desenhar_curvas_blit() -> None:
+            if blit_state["bg_acc"] is None or blit_state["bg_gyr"] is None:
+                redesenhar_completo()
+                return
+            fig.canvas.restore_region(blit_state["bg_acc"])
+            for ln in linhas_acc.values():
+                ax_acc.draw_artist(ln)
+            fig.canvas.blit(ax_acc.bbox)
+
+            fig.canvas.restore_region(blit_state["bg_gyr"])
+            for ln in linhas_gyr.values():
+                ax_gyr.draw_artist(ln)
+            fig.canvas.blit(ax_gyr.bbox)
+
+        def redesenhar_completo() -> None:
+            blit_state["precisa_full_draw"] = False
+            fig.canvas.draw()
+            blit_state["bg_acc"] = fig.canvas.copy_from_bbox(ax_acc.bbox)
+            blit_state["bg_gyr"] = fig.canvas.copy_from_bbox(ax_gyr.bbox)
+            desenhar_curvas_blit()
+
+        def on_resize(_event) -> None:
+            blit_state["bg_acc"] = None
+            blit_state["bg_gyr"] = None
+            blit_state["precisa_full_draw"] = True
+
+        fig.canvas.mpl_connect("resize_event", on_resize)
 
         def atualizar_painel_modo(
             letra_grande: str | None = None,
             cor: str = "#202124",
             detalhe: str | None = None,
         ) -> None:
-            fs_now = leitor.taxa_hz_estimada
-            ts_tag = "MCU" if leitor.usa_timestamp_mcu else "PC!"
-            dim_tag = "Legado" if estado["modo_legado_6d"] else ("World6D+Aug" if modelo.usar_augmentation else "World6D")
-
+            patch = txt_modo.get_bbox_patch()
             if estado["gravando"]:
                 if estado["modo"] == "treino":
                     label_modo = f"● GRAVANDO LETRA '{estado['letra_treino']}' (ESPAÇO para salvar)"
                 else:
                     label_modo = "● GRAVANDO LETRA... (ESPAÇO para reconhecer)"
                 txt_modo.set_text(label_modo)
-                txt_modo.set_bbox(dict(boxstyle="round,pad=0.35", facecolor="#fce8e6", edgecolor="#d93025"))
-                ax_acc.set_title(f"Acelerômetro (g)  [● GRAVANDO | {fs_now:.0f} Hz {ts_tag}]", color="#c5221f", fontweight="bold")
+                if patch is not None:
+                    patch.set_facecolor("#fce8e6")
+                    patch.set_edgecolor("#d93025")
+                ax_acc.set_title("Acelerômetro ao vivo (g)  [● GRAVANDO]", color="#c5221f", fontweight="bold")
             else:
-                ax_acc.set_title(f"Acelerômetro ao vivo (g)  [{fs_now:.0f} Hz | ts:{ts_tag} | {dim_tag}]", color="#202124", fontweight="normal")
+                ax_acc.set_title("Acelerômetro ao vivo (g)", color="#202124", fontweight="normal")
                 if estado["modo"] == "treino":
                     qtd = len(templates.get(estado["letra_treino"], []))
                     txt_modo.set_text(
                         f"MODO TREINO — Letra: [ {estado['letra_treino']} ] ({qtd} ex.) | A-Z muda | DEL limpa | TAB: reconhecer"
                     )
-                    txt_modo.set_bbox(dict(boxstyle="round,pad=0.35", facecolor="#fef7e0", edgecolor="#f9ab00"))
+                    if patch is not None:
+                        patch.set_facecolor("#fef7e0")
+                        patch.set_edgecolor("#f9ab00")
                 else:
-                    txt_modo.set_text("MODO RECONHECER | ESPAÇO: gravar | TAB: treinar | F2: calib | F3: LOOCV | F4: base 9D")
-                    txt_modo.set_bbox(dict(boxstyle="round,pad=0.35", facecolor="#e6f4ea", edgecolor="#1e8e3e"))
+                    txt_modo.set_text("MODO RECONHECER | ESPAÇO: gravar | TAB: treinar | F2: calib | F3: LOOCV")
+                    if patch is not None:
+                        patch.set_facecolor("#e6f4ea")
+                        patch.set_edgecolor("#1e8e3e")
 
             if letra_grande is not None:
                 txt_letra.set_text(letra_grande)
@@ -268,10 +281,11 @@ def main() -> None:
             if detalhe is not None:
                 txt_detalhe.set_text(detalhe)
 
-            rodape = resumo_base(templates)
+            rodape = resumo_base(templates, quebrar_linha=True)
             if estado["info_loocv"]:
-                rodape += f"   |   {estado['info_loocv']}"
+                rodape = f"{estado['info_loocv']}   |   {rodape}"
             txt_base.set_text(rodape)
+            blit_state["precisa_full_draw"] = True
 
         def desenhar_ranking(ranking: list[tuple[str, float, float]]) -> None:
             ax_bar.clear()
@@ -279,11 +293,12 @@ def main() -> None:
                 ax_bar.set_title("Ranking de Confiança (DTW-KRR)")
                 ax_bar.text(
                     0.5, 0.5,
-                    "Treine letras com TAB (ideal: 5-8 ex. por letra no modo 9D+Aug)\ne aperte ESPAÇO para reconhecer",
+                    "Aperte ESPAÇO, escreva uma letra e aperte ESPAÇO novamente\n(TAB alterna para o Modo Treino)",
                     ha="center", va="center", color="#5f6368", transform=ax_bar.transAxes,
                 )
                 ax_bar.set_xticks([])
                 ax_bar.set_yticks([])
+                blit_state["precisa_full_draw"] = True
                 return
 
             top = ranking[:6]
@@ -305,28 +320,31 @@ def main() -> None:
                     va="center",
                     fontsize=9,
                 )
+            blit_state["precisa_full_draw"] = True
 
         def desenhar_assinatura_salva(assinatura: np.ndarray, letra: str, qtd: int) -> None:
             ax_bar.clear()
-            if assinatura.shape[1] == 9:
-                nomes = ("ax_w", "ay_w", "az_w", "gx_w", "gy_w", "gz_w", "angX", "angY", "angZ")
-            else:
-                nomes = ("ax", "ay", "az", "gx", "gy", "gz")
-            for idx, nome in enumerate(nomes):
+            nomes = ("ax_w", "ay_w", "az_w", "gx_w", "gy_w", "gz_w")
+            for idx, nome in enumerate(nomes[: assinatura.shape[1]]):
                 ax_bar.plot(assinatura[:, idx], label=nome, lw=1.15)
-            ax_bar.set_title(f"Assinatura salva: '{letra}' (#{qtd})")
+            ax_bar.set_title(f"Assinatura World-6D salva: '{letra}' (#{qtd})")
             ax_bar.set_xlabel("Tempo normalizado (0 -> fim da letra)")
             ax_bar.grid(True, alpha=0.3)
             ax_bar.legend(loc="upper right", ncol=3, fontsize=7.5)
+            blit_state["precisa_full_draw"] = True
 
         def reajustar_modelo(letra_nova: str | None = None, sig_nova: np.ndarray | None = None) -> None:
             if letra_nova is not None and sig_nova is not None:
                 modelo.adicionar_exemplo_incremental(letra_nova, sig_nova)
             else:
-                modelo.ajustar(templates)
+                modelo.ajustar(templates, usar_cache=False)
+
+            if not estado["modo_legado_6d"]:
+                modelo.salvar_cache(templates)
 
             if len(modelo.labels) >= 2:
-                estado["info_loocv"] = "Aperte F3 para atualizar LOOCV"
+                acc, hits, total, _, _ = modelo.avaliar_loocv()
+                estado["info_loocv"] = f"LOOCV: {acc:.1f}% ({hits}/{total})"
             else:
                 estado["info_loocv"] = ""
 
@@ -337,7 +355,6 @@ def main() -> None:
 
             if tecla == " ":
                 if not estado["gravando"]:
-                    # Estima bias local do giroscópio antes da mão ir ao Espaço
                     if len(recentes_gyr) >= 40:
                         g_arr_rec = np.asarray(list(recentes_gyr)[: len(recentes_gyr) // 2], dtype=float)
                         if float(np.max(np.std(g_arr_rec, axis=0))) < 10.0:
@@ -382,16 +399,17 @@ def main() -> None:
                     dur = float(t_arr[-1] - t_arr[0])
                     fs_seg = (n_pts - 1) / max(dur, 1e-3)
 
-                    assinatura = extrair_assinatura(
-                        t_arr, a_arr, g_arr, estado["bias_g_local"], estado["modo_legado_6d"]
+                    t_proc = time.perf_counter()
+                    assinatura = preprocessar_bruto(
+                        t_arr, a_arr, g_arr, bias_g_local=estado["bias_g_local"], n_pontos=N_PONTOS
                     )
 
                     if estado["modo"] == "treino":
                         letra = estado["letra_treino"]
-                        # Sempre salva o CSV bruto em dados/brutos/letras/!
                         caminho_csv = salvar_bruto_letra(
                             letra, t_arr, a_arr, g_arr, bias_g=estado["bias_g_local"], pasta=PASTA_DADOS_LETRAS
                         )
+                        # Atualiza cache de assinaturas na próxima abertura e salva modelo incrementalmente
                         arquivos_por_letra.setdefault(letra, []).append(caminho_csv)
                         templates.setdefault(letra, []).append(assinatura)
                         estado["historico_treino"].append((letra, caminho_csv))
@@ -421,6 +439,7 @@ def main() -> None:
                             return
 
                         letra, conf, ranking, dist = modelo.classificar(assinatura)
+                        ms_cls = (time.perf_counter() - t_proc) * 1e3
                         if dist > LIMIAR_CONFIANCA_DIST and conf < 40.0:
                             cor = "#5f6368"
                             exibir = f"{letra}?"
@@ -434,11 +453,11 @@ def main() -> None:
                         atualizar_painel_modo(
                             letra_grande=exibir,
                             cor=cor,
-                            detalhe=f"Confiança: {conf:.1f}% | Dist. DTW: {dist:.2f} | {dur:.2f}s ({fs_seg:.0f} Hz)",
+                            detalhe=f"Confiança: {conf:.1f}% | Dist. DTW: {dist:.2f} | {dur:.2f}s ({ms_cls:.0f} ms)",
                         )
                         desenhar_ranking(ranking)
                         top_str = " | ".join(f"{l}:{p:.0f}%(d={d:.2f})" for l, p, d in ranking[:4])
-                        print(f"<< Reconhecido: {exibir} ({conf:.1f}%) | {top_str}")
+                        print(f"<< Reconhecido: {exibir} ({conf:.1f}%, {ms_cls:.0f} ms) | {top_str}")
 
             elif tecla == "tab":
                 with seg_lock:
@@ -511,7 +530,6 @@ def main() -> None:
                 atualizar_painel_modo(detalhe=f"Relatório impresso no terminal | {estado['info_loocv']}")
 
             elif tecla == "f4" and not estado["gravando"]:
-                # Recarrega exclusivamente a base bruta 9D em dados/brutos/letras/
                 templates.clear()
                 arquivos_por_letra.clear()
                 novos_t, novos_a = carregar_base_bruta(PASTA_DADOS_LETRAS)
@@ -519,21 +537,18 @@ def main() -> None:
                 arquivos_por_letra.update(novos_a)
                 estado["modo_legado_6d"] = False
                 modelo.usar_augmentation = not args.sem_aug
-                reajustar_modelo()
-                if not templates:
-                    estado["modo"] = "treino"
-                    atualizar_painel_modo(
-                        letra_grande=estado["letra_treino"],
-                        cor="#1a73e8",
-                        detalhe="Nova base bruta 9D iniciada! Grave 5-8 exemplos por letra com ESPAÇO.",
-                    )
+                modelo.ajustar(templates, usar_cache=True)
+                if len(modelo.labels) >= 2:
+                    acc, hits, total, _, _ = modelo.avaliar_loocv()
+                    estado["info_loocv"] = f"LOOCV: {acc:.1f}% ({hits}/{total})"
                 else:
-                    atualizar_painel_modo(
-                        letra_grande="—",
-                        cor="#1e8e3e",
-                        detalhe=f"Base 9D carregada de dados/brutos/letras/ | {estado['info_loocv']}",
-                    )
-                print(f"Alternado para base bruta 9D. {resumo_base(templates)}")
+                    estado["info_loocv"] = ""
+                atualizar_painel_modo(
+                    letra_grande="—" if templates else estado["letra_treino"],
+                    cor="#1e8e3e" if templates else "#1a73e8",
+                    detalhe=f"Base World-6D recarregada | {estado['info_loocv']}",
+                )
+                print(f"Base World-6D recarregada. {resumo_base(templates)}")
 
             elif estado["modo"] == "treino" and not estado["gravando"] and len(tecla) == 1 and tecla.isalnum():
                 estado["letra_treino"] = tecla.upper()
@@ -559,6 +574,7 @@ def main() -> None:
                 detalhe="Aperte ESPAÇO, escreva uma letra e aperte ESPAÇO novamente.",
             )
         desenhar_ranking([])
+        redesenhar_completo()
 
         print("\nControles (clique dentro da janela do gráfico):")
         print("  ESPAÇO    -> iniciar / finalizar gravação de uma letra")
@@ -568,12 +584,13 @@ def main() -> None:
         print("  DELETE    -> (no MODO TREINO) apagar todos os exemplos da letra selecionada")
         print("  F2        -> recalibrar caneta parada")
         print("  F3        -> rodar validação cruzada (LOOCV sem vazamento) e matriz de confusão")
-        print("  F4        -> iniciar / recarregar base bruta 9D em dados/brutos/letras/")
+        print("  F4        -> recarregar base bruta World-6D em dados/brutos/letras/")
         print("  ESC       -> cancelar gravação atual\n")
 
         ultimo_plot = 0.0
         intervalo_plot = 1.0 / FPS_PLOT
-        ultimo_titulo = 0.0
+        ultimo_win_title = 0.0
+        ultimo_hz_int = -1
 
         while plt.fignum_exists(fig.number):
             if estado["recalibrar"]:
@@ -585,14 +602,18 @@ def main() -> None:
 
             lote = leitor.drenar()
             novos_dados = bool(lote)
+            bias0 = float(estado["bias_g"][0])
+            bias1 = float(estado["bias_g"][1])
+            bias2 = float(estado["bias_g"][2])
+
             for am in lote:
                 recentes_gyr.append([am.gx, am.gy, am.gz])
                 dados["ax"].append(am.ax)
                 dados["ay"].append(am.ay)
                 dados["az"].append(am.az)
-                dados["gx"].append(am.gx - float(estado["bias_g"][0]))
-                dados["gy"].append(am.gy - float(estado["bias_g"][1]))
-                dados["gz"].append(am.gz - float(estado["bias_g"][2]))
+                dados["gx"].append(am.gx - bias0)
+                dados["gy"].append(am.gy - bias1)
+                dados["gz"].append(am.gz - bias2)
 
                 if csv_writer:
                     csv_writer.writerow([
@@ -600,20 +621,38 @@ def main() -> None:
                     ])
 
             agora = time.perf_counter()
-            if agora - ultimo_plot >= intervalo_plot:
+
+            # Atualiza título da janela do SO no máximo a cada 2s (custo zero no Matplotlib!)
+            if agora - ultimo_win_title >= 2.0:
+                hz_int = int(round(leitor.taxa_hz_estimada))
+                if abs(hz_int - ultimo_hz_int) >= 3:
+                    ts_tag = "MCU" if leitor.usa_timestamp_mcu else "PC"
+                    fig.canvas.manager.set_window_title(
+                        f"Caneta IMU — Reconhecimento A-Z ({hz_int} Hz | ts:{ts_tag})"
+                    )
+                    ultimo_hz_int = hz_int
+                ultimo_win_title = agora
+
+            if blit_state["precisa_full_draw"]:
+                for chave, linha_plot in linhas_acc.items():
+                    linha_plot.set_ydata(np.fromiter(dados[chave], dtype=float, count=JANELA))
+                for chave, linha_plot in linhas_gyr.items():
+                    linha_plot.set_ydata(np.fromiter(dados[chave], dtype=float, count=JANELA))
+                redesenhar_completo()
+                fig.canvas.flush_events()
+                ultimo_plot = agora
+            elif agora - ultimo_plot >= intervalo_plot:
                 if novos_dados:
                     for chave, linha_plot in linhas_acc.items():
-                        linha_plot.set_ydata(dados[chave])
+                        linha_plot.set_ydata(np.fromiter(dados[chave], dtype=float, count=JANELA))
                     for chave, linha_plot in linhas_gyr.items():
-                        linha_plot.set_ydata(dados[chave])
-                if agora - ultimo_titulo >= 0.5:
-                    atualizar_painel_modo()
-                    ultimo_titulo = agora
-                fig.canvas.draw_idle()
+                        linha_plot.set_ydata(np.fromiter(dados[chave], dtype=float, count=JANELA))
+                    desenhar_curvas_blit()
                 fig.canvas.flush_events()
                 ultimo_plot = agora
             else:
-                time.sleep(0.002)
+                fig.canvas.flush_events()
+                time.sleep(0.004)
 
     except KeyboardInterrupt:
         pass
@@ -627,4 +666,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-#teste

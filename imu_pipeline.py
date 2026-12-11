@@ -12,7 +12,7 @@ Responsabilidades:
 4. Data augmentation físico (rotações de pegada/roll no eixo da gravidade + leve variação
    temporal) aplicado apenas nos conjuntos de treino (sem vazamento na validação).
 5. ClassificadorCaneta: DTW multivariado vetorizado + Kernel Ridge balanceado com atualização
-   incremental rápida e compatibilidade retroativa com templates legados (48, 6).
+   incremental rápida em assinaturas World-6D (48, 6).
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ from __future__ import annotations
 import csv
 import glob
 import hashlib
-import json
 import os
+import struct
 import threading
 import time
 from collections import deque
@@ -43,10 +43,66 @@ PASTA_DADOS_BRUTOS = os.path.join(PASTA_PROJETO, "dados", "brutos")
 PASTA_DADOS_LETRAS = os.path.join(PASTA_DADOS_BRUTOS, "letras")
 PASTA_MODELOS = os.path.join(PASTA_PROJETO, "modelos")
 PASTA_RESULTADOS = os.path.join(PASTA_PROJETO, "resultados")
-ARQUIVO_TEMPLATES_LEGADO = os.path.join(PASTA_MODELOS, "templates_letras.json")
 ARQUIVO_CACHE_ASSINATURAS = os.path.join(PASTA_MODELOS, "cache_assinaturas_world6d.npz")
 ARQUIVO_CACHE_DTW = os.path.join(PASTA_MODELOS, "cache_dtw_world6d.npz")
 VERSAO_CACHE = "world6d_v2"
+
+
+def normalizar_nome_usuario(usuario: str) -> str:
+    """Normaliza nome de pasta de usuário (minúsculas, sem espaços extras)."""
+    limpo = "".join(c for c in usuario.strip().lower() if c.isalnum() or c in ("-", "_"))
+    return limpo
+
+
+def listar_usuarios_brutos(pasta_brutos: str = PASTA_DADOS_BRUTOS) -> list[str]:
+    """Lista subpastas de usuários em `dados/brutos/` (ex.: ['goncalo', 'rafael'])."""
+    if not os.path.isdir(pasta_brutos):
+        return []
+    usuarios: list[str] = []
+    with os.scandir(pasta_brutos) as it:
+        for entry in it:
+            if entry.is_dir() and not entry.name.startswith(".") and entry.name.lower() != "letras":
+                usuarios.append(entry.name)
+    return sorted(usuarios)
+
+
+def resolver_caminhos_usuario(
+    usuario: str | None = None,
+    pasta_brutos: str = PASTA_DADOS_BRUTOS,
+) -> tuple[str, list[str], str, str, str]:
+    """
+    Resolve diretórios e caches isolados para um usuário específico ou para 'todos'.
+
+    Retorna:
+      (nome_resolvido, pastas_leitura, pasta_escrita, cache_assinaturas, cache_dtw)
+    """
+    if usuario is None or usuario.strip().lower() in ("", "todos", "all"):
+        pastas_leitura: list[str] = []
+        for u in listar_usuarios_brutos(pasta_brutos):
+            p_letras = os.path.join(pasta_brutos, u, "letras")
+            p_raiz = os.path.join(pasta_brutos, u)
+            if os.path.isdir(p_letras):
+                pastas_leitura.append(p_letras)
+            elif os.path.isdir(p_raiz):
+                pastas_leitura.append(p_raiz)
+        cache_sig = os.path.join(PASTA_MODELOS, "cache_assinaturas_todos_world6d.npz")
+        cache_dtw = os.path.join(PASTA_MODELOS, "cache_dtw_todos_world6d.npz")
+        return "todos", pastas_leitura, "", cache_sig, cache_dtw
+
+    u_norm = normalizar_nome_usuario(usuario)
+    if not u_norm:
+        raise ValueError(f"Nome de usuário inválido: {usuario!r}")
+
+    pasta_u = os.path.join(pasta_brutos, u_norm)
+    pasta_letras = os.path.join(pasta_u, "letras")
+    pastas_leitura = [pasta_letras]
+    # Também aceita CSVs soltos diretamente em dados/brutos/<usuario>/ caso existam
+    if os.path.isdir(pasta_u):
+        pastas_leitura.append(pasta_u)
+
+    cache_sig = os.path.join(PASTA_MODELOS, f"cache_assinaturas_{u_norm}_world6d.npz")
+    cache_dtw = os.path.join(PASTA_MODELOS, f"cache_dtw_{u_norm}_world6d.npz")
+    return u_norm, pastas_leitura, pasta_letras, cache_sig, cache_dtw
 
 # Parâmetros de sinal e classificação (calibrados nos dados reais da caneta)
 FS_UNIFORME = 200.0             # Grade uniforme (Hz) antes da filtragem Butterworth
@@ -80,31 +136,35 @@ class AmostraIMU:
     usa_mcu_ts: bool
 
 
+# Protocolo binário 400 Hz (FastBMI270): <HI6h = 18 bytes
+_PKT_HEADER = b"\x55\xaa"
+_PKT_STRUCT = struct.Struct("<HI6h")
+_PKT_SIZE = _PKT_STRUCT.size  # 18 bytes
+_ACC_SCALE_4G = 4.0 / 32768.0
+_GYR_SCALE_2000DPS = 2000.0 / 32768.0
+
+
 def parse_linha_serial(linha: str) -> tuple[int | None, float, float, float, float, float, float] | None:
     """
-    Faz parsing de uma linha enviada pelo Arduino:
-      Novo firmware: t:1234567\tax:...\tay:...\taz:...\tgx:...\tgy:...\tgz:...
-      Firmware antigo: ax:...\tay:...\taz:...\tgx:...\tgy:...\tgz:...
+    Faz parsing de uma linha CSV compacta do firmware (`USE_BINARY_OUTPUT 0`):
+      ts_us,ax_raw,ay_raw,az_raw,gx_raw,gy_raw,gz_raw
     """
-    if "ax:" not in linha or "gx:" not in linha:
+    if "," not in linha or linha.startswith("Erro"):
+        return None
+    partes = linha.split(",")
+    if len(partes) != 7:
         return None
     try:
-        pares: dict[str, str] = {}
-        for item in linha.split("\t"):
-            if ":" in item:
-                k, v = item.split(":", 1)
-                pares[k] = v
-        ts_us = int(pares["t"]) if "t" in pares else None
         return (
-            ts_us,
-            float(pares["ax"]),
-            float(pares["ay"]),
-            float(pares["az"]),
-            float(pares["gx"]),
-            float(pares["gy"]),
-            float(pares["gz"]),
+            int(partes[0]),
+            int(partes[1]) * _ACC_SCALE_4G,
+            int(partes[2]) * _ACC_SCALE_4G,
+            int(partes[3]) * _ACC_SCALE_4G,
+            int(partes[4]) * _GYR_SCALE_2000DPS,
+            int(partes[5]) * _GYR_SCALE_2000DPS,
+            int(partes[6]) * _GYR_SCALE_2000DPS,
         )
-    except (ValueError, KeyError):
+    except ValueError:
         return None
 
 
@@ -208,8 +268,39 @@ class LeitorSerialIMU:
         fs_est = (len(t_cal) - 1) / dur_real
         return g0, bias_g, fs_est
 
+    def _emitir_amostra(self, parsed: tuple[int | None, float, float, float, float, float, float]) -> None:
+        ts_us, ax, ay, az, gx, gy, gz = parsed
+        if ts_us is not None:
+            if self._ultimo_ts_us is None:
+                self._ultimo_ts_us = ts_us
+                self._t_mcu_acum_us = 0
+            else:
+                # Trata wrap-around de unsigned long 32-bit (micros() a cada ~71.6 min)
+                delta = (ts_us - self._ultimo_ts_us) & 0xFFFFFFFF
+                if delta > 5_000_000:
+                    # Salto anômalo (ex. reset da placa): reinicia acumulador suavemente
+                    delta = 2500
+                self._t_mcu_acum_us += delta
+                self._ultimo_ts_us = ts_us
+            t_s = self._t_mcu_acum_us * 1e-6
+            usa_mcu = True
+        else:
+            t_s = time.perf_counter() - self._t0_pc
+            usa_mcu = False
+
+        amostra = AmostraIMU(t_s, ax, ay, az, gx, gy, gz, usa_mcu)
+        with self._lock:
+            self._usa_mcu_ts = usa_mcu
+            self._amostras_total += 1
+            self._ts_recentes.append(t_s)
+            self._fila.append(amostra)
+            cb = self._callback_gravacao
+        if cb is not None:
+            cb(amostra)
+
     def _loop_leitura(self) -> None:
         buf = bytearray()
+        sincronizado_bin = False
         while not self._stop_evt.is_set():
             try:
                 n_wait = self._ser.in_waiting
@@ -217,45 +308,59 @@ class LeitorSerialIMU:
                 if not chunk:
                     continue
                 buf.extend(chunk)
+
+                # 1. Tenta decodificar pacotes binários de 18 bytes (header 0xAA55 -> b'\x55\xaa')
                 while True:
-                    nl = buf.find(b"\n")
-                    if nl < 0:
+                    if not sincronizado_bin:
+                        pos = buf.find(_PKT_HEADER)
+                        if pos < 0:
+                            break
+                        # Exige ver o header do pacote seguinte (+18 bytes) para evitar falso sincronismo
+                        if len(buf) < pos + _PKT_SIZE + 2:
+                            break
+                        if buf[pos + _PKT_SIZE : pos + _PKT_SIZE + 2] == _PKT_HEADER:
+                            if pos > 0:
+                                del buf[:pos]
+                            sincronizado_bin = True
+                        else:
+                            # Falso positivo no payload: avança 1 byte e tenta o próximo 0x55 0xAA
+                            del buf[: pos + 1]
+                            continue
+
+                    if len(buf) < _PKT_SIZE:
                         break
-                    raw_line = bytes(buf[:nl])
-                    del buf[: nl + 1]
-                    linha = raw_line.decode("utf-8", errors="ignore").strip()
-                    parsed = parse_linha_serial(linha)
-                    if parsed is None:
+                    if buf[:2] != _PKT_HEADER:
+                        sincronizado_bin = False
                         continue
 
-                    ts_us, ax, ay, az, gx, gy, gz = parsed
-                    if ts_us is not None:
-                        if self._ultimo_ts_us is None:
-                            self._ultimo_ts_us = ts_us
-                            self._t_mcu_acum_us = 0
-                        else:
-                            # Trata wrap-around de unsigned long 32-bit (micros() a cada ~71.6 min)
-                            delta = (ts_us - self._ultimo_ts_us) & 0xFFFFFFFF
-                            if delta > 5_000_000:
-                                # Salto anômalo (ex. reset da placa): reinicia acumulador suavemente
-                                delta = 2500
-                            self._t_mcu_acum_us += delta
-                            self._ultimo_ts_us = ts_us
-                        t_s = self._t_mcu_acum_us * 1e-6
-                        usa_mcu = True
-                    else:
-                        t_s = time.perf_counter() - self._t0_pc
-                        usa_mcu = False
+                    _, ts_us, ax_r, ay_r, az_r, gx_r, gy_r, gz_r = _PKT_STRUCT.unpack_from(buf, 0)
+                    del buf[:_PKT_SIZE]
+                    self._emitir_amostra((
+                        ts_us,
+                        ax_r * _ACC_SCALE_4G,
+                        ay_r * _ACC_SCALE_4G,
+                        az_r * _ACC_SCALE_4G,
+                        gx_r * _GYR_SCALE_2000DPS,
+                        gy_r * _GYR_SCALE_2000DPS,
+                        gz_r * _GYR_SCALE_2000DPS,
+                    ))
 
-                    amostra = AmostraIMU(t_s, ax, ay, az, gx, gy, gz, usa_mcu)
-                    with self._lock:
-                        self._usa_mcu_ts = usa_mcu
-                        self._amostras_total += 1
-                        self._ts_recentes.append(t_s)
-                        self._fila.append(amostra)
-                        cb = self._callback_gravacao
-                    if cb is not None:
-                        cb(amostra)
+                # 2. Se não está em fluxo binário, tenta linhas de texto (firmware antigo ou CSV)
+                if not sincronizado_bin:
+                    while True:
+                        nl = buf.find(b"\n")
+                        if nl < 0:
+                            break
+                        raw_line = bytes(buf[:nl])
+                        del buf[: nl + 1]
+                        linha = raw_line.decode("utf-8", errors="ignore").strip()
+                        parsed = parse_linha_serial(linha)
+                        if parsed is not None:
+                            self._emitir_amostra(parsed)
+
+                    # Evita crescimento ilimitado caso chegue ruído sem '\n' nem header válido
+                    if len(buf) > 4096:
+                        del buf[:-64]
             except Exception:
                 if self._stop_evt.is_set():
                     break
@@ -658,11 +763,10 @@ def dtw_lote(seq_ref: np.ndarray, seqs_arr: np.ndarray, banda: int = BANDA_DTW) 
 
 class ClassificadorCaneta:
     """
-    Classificador DTW-KRR balanceado com:
-    - Suporte a data augmentation físico (cada exemplo real gera variações marcadas com o
-      mesmo `source_id`, para que o LOOCV nunca vaze cópias aumentadas do exemplo testado!).
-    - Atualização incremental rápida ao adicionar 1 novo exemplo durante o treino ao vivo.
-    - Compatibilidade tanto com assinaturas 9D (novo pipeline bruto) quanto 6D (JSON legado).
+    Classificador DTW-KRR balanceado em assinaturas World-6D com:
+    - Data augmentation físico (cada exemplo real gera variações marcadas com o mesmo
+      `source_id`, para que o LOOCV nunca vaze cópias aumentadas do exemplo testado).
+    - Atualização incremental O(M) ao adicionar 1 novo exemplo durante o treino ao vivo.
     """
 
     def __init__(self, usar_augmentation: bool = True) -> None:
@@ -1020,16 +1124,19 @@ def carregar_csv_bruto(caminho: str) -> tuple[np.ndarray, np.ndarray, np.ndarray
 
 
 def carregar_base_bruta(
-    pasta: str = PASTA_DADOS_LETRAS,
+    pasta: str | list[str] = PASTA_DADOS_LETRAS,
     caminho_cache: str = ARQUIVO_CACHE_ASSINATURAS,
 ) -> tuple[dict[str, list[np.ndarray]], dict[str, list[str]]]:
     """
-    Lê todos os CSVs brutos de letras em `pasta` com cache incremental em disco:
-    arquivos cujo (nome, mtime_ns, tamanho) não mudaram não precisam ser relidos do Google Drive!
+    Lê todos os CSVs brutos de letras em `pasta` (uma pasta ou lista de pastas) com cache
+    incremental em disco: arquivos cujo (chave_relativa, mtime_ns, tamanho) não mudaram
+    não precisam ser relidos do Google Drive.
     """
     templates: dict[str, list[np.ndarray]] = {}
     arquivos: dict[str, list[str]] = {}
-    if not os.path.isdir(pasta):
+    pastas = [pasta] if isinstance(pasta, str) else list(pasta)
+    pastas_validas = [p for p in pastas if p and os.path.isdir(p)]
+    if not pastas_validas:
         return templates, arquivos
 
     # Carrega cache existente de assinaturas por arquivo
@@ -1048,11 +1155,18 @@ def carregar_base_bruta(
             cache_sigs = {}
 
     entradas = []
-    with os.scandir(pasta) as it:
-        for entry in it:
-            if entry.is_file() and entry.name.lower().endswith(".csv"):
-                st = entry.stat()
-                entradas.append((entry.name, entry.path, int(st.st_mtime_ns), int(st.st_size)))
+    vistos: set[str] = set()
+    for p_dir in pastas_validas:
+        with os.scandir(p_dir) as it:
+            for entry in it:
+                if entry.is_file() and entry.name.lower().endswith(".csv"):
+                    abs_path = os.path.abspath(entry.path)
+                    if abs_path in vistos:
+                        continue
+                    vistos.add(abs_path)
+                    st = entry.stat()
+                    chave_nome = os.path.relpath(abs_path, PASTA_DADOS_BRUTOS).replace("\\", "/")
+                    entradas.append((chave_nome, entry.name, abs_path, int(st.st_mtime_ns), int(st.st_size)))
     entradas.sort(key=lambda x: x[0])
 
     mudou = False
@@ -1061,7 +1175,7 @@ def carregar_base_bruta(
     novos_sizes: list[int] = []
     novos_sigs: list[np.ndarray] = []
 
-    for nome_arq, caminho, mtime_ns, size_b in entradas:
+    for chave_nome, nome_arq, caminho, mtime_ns, size_b in entradas:
         base = os.path.splitext(nome_arq)[0]
         partes = base.rsplit("_", 1)
         if not partes:
@@ -1070,7 +1184,7 @@ def carregar_base_bruta(
         if len(letra) != 1 or not letra.isalnum():
             continue
 
-        chave = (nome_arq, mtime_ns, size_b)
+        chave = (chave_nome, mtime_ns, size_b)
         sig = cache_sigs.get(chave)
         if sig is None:
             try:
@@ -1080,12 +1194,12 @@ def carregar_base_bruta(
                 sig = preprocessar_bruto(t_arr, a_arr, g_arr, bias_g_local=None, n_pontos=N_PONTOS).astype(np.float32).astype(float)
                 mudou = True
             except Exception as e:
-                print(f"Aviso: ignorando {nome_arq} ({e})")
+                print(f"Aviso: ignorando {chave_nome} ({e})")
                 continue
 
         templates.setdefault(letra, []).append(sig)
         arquivos.setdefault(letra, []).append(caminho)
-        novos_nomes.append(nome_arq)
+        novos_nomes.append(chave_nome)
         novos_mtimes.append(mtime_ns)
         novos_sizes.append(size_b)
         novos_sigs.append(sig)
@@ -1105,35 +1219,6 @@ def carregar_base_bruta(
             pass
 
     return templates, arquivos
-
-
-def carregar_templates_json(caminho: str = ARQUIVO_TEMPLATES_LEGADO) -> dict[str, list[np.ndarray]]:
-    if not os.path.exists(caminho):
-        return {}
-    try:
-        with open(caminho, "r", encoding="utf-8") as f:
-            bruto = json.load(f)
-        out: dict[str, list[np.ndarray]] = {}
-        for letra, lista in bruto.items():
-            seqs = [np.asarray(seq, dtype=float) for seq in lista]
-            seqs = [s for s in seqs if s.ndim == 2 and s.shape[0] == N_PONTOS and s.shape[1] in (6, 9)]
-            if seqs:
-                out[letra] = seqs
-        return out
-    except (OSError, ValueError, json.JSONDecodeError) as e:
-        print(f"Aviso: não foi possível ler {caminho}: {e}")
-        return {}
-
-
-def salvar_templates_json(templates: dict[str, list[np.ndarray]], caminho: str = ARQUIVO_TEMPLATES_LEGADO) -> None:
-    os.makedirs(os.path.dirname(caminho), exist_ok=True)
-    serializavel = {
-        letra: [np.round(seq, 5).tolist() for seq in lista]
-        for letra, lista in sorted(templates.items())
-        if lista
-    }
-    with open(caminho, "w", encoding="utf-8") as f:
-        json.dump(serializavel, f)
 
 
 def resumo_base(templates: dict[str, list[np.ndarray]], quebrar_linha: bool = False) -> str:

@@ -1,4 +1,27 @@
 #include "Arduino_BMI270_BMM150.h"
+#include <Wire.h>
+
+// 1 = Binário 18 bytes (recomendado para 400 Hz)
+// 0 = CSV compacto para debug no Serial Monitor
+#define USE_BINARY_OUTPUT 1
+
+// Endereço I2C padrão do BMI270 no Nano 33 BLE Rev2 (0x68)
+static constexpr uint8_t BMI270_ADDR       = BMI2_I2C_PRIM_ADDR;
+static constexpr uint8_t REG_STATUS        = 0x03; // bit 7: drdy_acc, bit 6: drdy_gyr
+static constexpr uint8_t BURST_LEN         = 21;   // 0x03 até 0x17 inclusive
+static constexpr uint8_t DRDY_ACC_GYR_MASK = 0xC0;
+
+// Fatores de escala (Accel ±4g, Gyro ±2000 dps)
+static constexpr float ACC_SCALE = 4.0f / 32768.0f;
+static constexpr float GYR_SCALE = 2000.0f / 32768.0f;
+
+// Pacote binário de 18 bytes sem padding
+struct __attribute__((packed)) ImuPacket {
+  uint16_t header; // 0xAA55 para sincronismo no receptor
+  uint32_t ts_us;  // micros() do cristal do MCU
+  int16_t  ax, ay, az;
+  int16_t  gx, gy, gz;
+};
 
 class FastBMI270 : public BoschSensorClass {
 public:
@@ -45,47 +68,68 @@ protected:
 
 FastBMI270 fastIMU(Wire1);
 
-float offsetGX = 0.0f, offsetGY = 0.0f, offsetGZ = 0.0f;
+int32_t offsetGX_raw = 0, offsetGY_raw = 0, offsetGZ_raw = 0;
 
-int appendFloat(char* dst, float val, int casas) {
-  int pos = 0;
-  if (val < 0.0f) {
-    dst[pos++] = '-';
-    val = -val;
+static inline int16_t clampInt16(int32_t v) {
+  if (v > 32767) return 32767;
+  if (v < -32768) return -32768;
+  return (int16_t)v;
+}
+
+// Lê STATUS (0x03) + AUX (0x04..0x0B) + ACC (0x0C..0x11) + GYR (0x12..0x17) em 1 burst
+bool readImuBurst(int16_t &ax, int16_t &ay, int16_t &az,
+                  int16_t &gx, int16_t &gy, int16_t &gz) {
+  Wire1.beginTransmission(BMI270_ADDR);
+  Wire1.write(REG_STATUS);
+  if (Wire1.endTransmission(false) != 0) {
+    return false;
   }
-  long mult = (casas == 4) ? 10000L : 100L;
-  long escalado = (long)(val * mult + 0.5f);
-  long inteiro = escalado / mult;
-  long frac = escalado % mult;
-  if (casas == 4) {
-    pos += sprintf(dst + pos, "%ld.%04ld", inteiro, frac);
-  } else {
-    pos += sprintf(dst + pos, "%ld.%02ld", inteiro, frac);
+
+  if (Wire1.requestFrom(BMI270_ADDR, BURST_LEN) != BURST_LEN) {
+    return false;
   }
-  return pos;
+
+  uint8_t raw[BURST_LEN];
+  for (uint8_t i = 0; i < BURST_LEN; i++) {
+    raw[i] = Wire1.read();
+  }
+
+  // Só aceita a amostra se tanto acelerômetro quanto giroscópio estiverem prontos
+  if ((raw[0] & DRDY_ACC_GYR_MASK) != DRDY_ACC_GYR_MASK) {
+    return false;
+  }
+
+  // Offset 9 = 0x0C (ACC_X_LSB) .. Offset 20 = 0x17 (GYR_Z_MSB)
+  ax = (int16_t)((raw[10] << 8) | raw[9]);
+  ay = (int16_t)((raw[12] << 8) | raw[11]);
+  az = (int16_t)((raw[14] << 8) | raw[13]);
+  gx = (int16_t)((raw[16] << 8) | raw[15]);
+  gy = (int16_t)((raw[18] << 8) | raw[17]);
+  gz = (int16_t)((raw[20] << 8) | raw[19]);
+
+  return true;
 }
 
 void calibrarGiroscopio(int amostras = 800) {
   digitalWrite(LED_BUILTIN, HIGH);
   delay(500);
 
-  float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+  int64_t sx = 0, sy = 0, sz = 0;
   int lidas = 0;
+  int16_t ax, ay, az, gx, gy, gz;
 
   while (lidas < amostras) {
-    if (fastIMU.gyroscopeAvailable()) {
-      float x, y, z;
-      fastIMU.readGyroscope(x, y, z);
-      sx += x;
-      sy += y;
-      sz += z;
+    if (readImuBurst(ax, ay, az, gx, gy, gz)) {
+      sx += gx;
+      sy += gy;
+      sz += gz;
       lidas++;
     }
   }
 
-  offsetGX = sx / amostras;
-  offsetGY = sy / amostras;
-  offsetGZ = sz / amostras;
+  offsetGX_raw = (int32_t)(sx / amostras);
+  offsetGY_raw = (int32_t)(sy / amostras);
+  offsetGZ_raw = (int32_t)(sz / amostras);
   digitalWrite(LED_BUILTIN, LOW);
 }
 
@@ -100,41 +144,38 @@ void setup() {
   }
 
   Wire1.setClock(400000);
-
-  Serial.print("Taxa Acelerometro = ");
-  Serial.print(fastIMU.accelerationSampleRate());
-  Serial.println(" Hz");
-
-  Serial.print("Taxa Giroscopio = ");
-  Serial.print(fastIMU.gyroscopeSampleRate());
-  Serial.println(" Hz");
-
   calibrarGiroscopio(800);
 }
 
 void loop() {
-  if (fastIMU.accelerationAvailable() && fastIMU.gyroscopeAvailable()) {
-    unsigned long ts_us = micros();
-    float ax, ay, az;
-    float gx, gy, gz;
+  static uint32_t lastSampleUs = 0;
 
-    fastIMU.readAcceleration(ax, ay, az);
-    fastIMU.readGyroscope(gx, gy, gz);
+  // Evita saturar o barramento I2C antes de ~2,1 ms (período alvo = 2,5 ms)
+  if ((uint32_t)(micros() - lastSampleUs) < 2100) {
+    return;
+  }
 
-    gx -= offsetGX;
-    gy -= offsetGY;
-    gz -= offsetGZ;
+  int16_t ax, ay, az, gx, gy, gz;
+  if (readImuBurst(ax, ay, az, gx, gy, gz)) {
+    uint32_t ts_us = micros();
+    lastSampleUs = ts_us;
 
-    char buf[120];
-    int n = 0;
-    n += sprintf(buf + n, "t:%lu\t", ts_us);
-    n += sprintf(buf + n, "ax:"); n += appendFloat(buf + n, ax, 4); buf[n++] = '\t';
-    n += sprintf(buf + n, "ay:"); n += appendFloat(buf + n, ay, 4); buf[n++] = '\t';
-    n += sprintf(buf + n, "az:"); n += appendFloat(buf + n, az, 4); buf[n++] = '\t';
-    n += sprintf(buf + n, "gx:"); n += appendFloat(buf + n, gx, 2); buf[n++] = '\t';
-    n += sprintf(buf + n, "gy:"); n += appendFloat(buf + n, gy, 2); buf[n++] = '\t';
-    n += sprintf(buf + n, "gz:"); n += appendFloat(buf + n, gz, 2); buf[n++] = '\n';
+    gx = clampInt16((int32_t)gx - offsetGX_raw);
+    gy = clampInt16((int32_t)gy - offsetGY_raw);
+    gz = clampInt16((int32_t)gz - offsetGZ_raw);
 
+#if USE_BINARY_OUTPUT
+    ImuPacket pkt;
+    pkt.header = 0xAA55;
+    pkt.ts_us  = ts_us;
+    pkt.ax = ax; pkt.ay = ay; pkt.az = az;
+    pkt.gx = gx; pkt.gy = gy; pkt.gz = gz;
+    Serial.write((const uint8_t*)&pkt, sizeof(pkt));
+#else
+    char buf[72];
+    int n = snprintf(buf, sizeof(buf), "%lu,%d,%d,%d,%d,%d,%d\n",
+                     (unsigned long)ts_us, ax, ay, az, gx, gy, gz);
     Serial.write(buf, n);
+#endif
   }
 }

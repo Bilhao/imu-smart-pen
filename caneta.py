@@ -10,7 +10,6 @@ Otimizações de desempenho para 26 letras (A-Z):
 """
 
 import argparse
-import csv
 import os
 import threading
 import time
@@ -21,20 +20,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from imu_pipeline import (
-    ARQUIVO_TEMPLATES_LEGADO,
     LIMIAR_CONFIANCA_DIST,
     N_PONTOS,
-    PASTA_DADOS_LETRAS,
     AmostraIMU,
     ClassificadorCaneta,
     LeitorSerialIMU,
     carregar_base_bruta,
-    carregar_templates_json,
     imprimir_relatorio_loocv,
+    listar_usuarios_brutos,
     preprocessar_bruto,
+    resolver_caminhos_usuario,
     resumo_base,
     salvar_bruto_letra,
-    salvar_templates_json,
 )
 
 # Desativa atalhos padrão do Matplotlib para liberar A-Z no modo de treino
@@ -61,25 +58,45 @@ for _k in (
 
 PORTA_PADRAO = "COM10"
 BAUD_PADRAO = 115200
-JANELA = 400                    # ~2.4 s a 162 Hz / 1.0 s a 400 Hz (leve e responsivo)
-SALVAR_CSV_FLUXO = False
+JANELA = 400                    # ~1.0 s a 400 Hz
 TEMPO_CALIBRACAO = 1.5
 FPS_PLOT = 25.0
+
+
+def selecionar_usuario_interativo() -> str:
+    """Pergunta no terminal qual pasta de usuário abrir quando `--usuario` não é informado."""
+    disponiveis = listar_usuarios_brutos()
+    opcoes = ", ".join(disponiveis + ["todos"]) if disponiveis else "todos"
+    padrao = disponiveis[0] if len(disponiveis) == 1 else "todos"
+    try:
+        resp = input(
+            f"Usuário para carregar/gravar [{opcoes}] ou digite um novo nome (Enter = {padrao}): "
+        ).strip()
+    except EOFError:
+        resp = ""
+    return resp or padrao
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Caneta IMU - Treino manual e Reconhecimento")
     parser.add_argument("--porta", default=PORTA_PADRAO, help=f"Porta serial (padrão: {PORTA_PADRAO})")
     parser.add_argument("--baud", type=int, default=BAUD_PADRAO, help=f"Baud rate (padrão: {BAUD_PADRAO})")
+    parser.add_argument(
+        "--usuario",
+        default=None,
+        help="Pasta do usuário em dados/brutos/<usuario>/ (ex.: rafael, goncalo, ou 'todos')",
+    )
     parser.add_argument("--sem-aug", action="store_true", help="Desativa data augmentation físico")
-    parser.add_argument("--legado", action="store_true", help="Força carregar modelos/templates_letras.json")
     args = parser.parse_args()
+
+    usuario_escolhido = args.usuario if args.usuario is not None else selecionar_usuario_interativo()
+    usuario_ativo, pastas_leitura, pasta_escrita, cache_sig, cache_dtw = resolver_caminhos_usuario(
+        usuario_escolhido
+    )
+    print(f"Usuário ativo: [{usuario_ativo}] | Pasta de gravação: {pasta_escrita or '(somente leitura: todos)'}")
 
     leitor = LeitorSerialIMU(args.porta, args.baud)
     leitor.iniciar()
-
-    csv_file = None
-    csv_writer = None
 
     try:
         print(f"Conectando em {args.porta}... aguardando dados da placa...")
@@ -95,30 +112,21 @@ def main() -> None:
         )
 
         t_ini_load = time.perf_counter()
-        arquivos_por_letra: dict[str, list[str]] = {}
-        modo_legado_6d = False
-        if not args.legado:
-            templates, arquivos_por_letra = carregar_base_bruta(PASTA_DADOS_LETRAS)
-        else:
-            templates = {}
-
-        if not templates:
-            leg = carregar_templates_json(ARQUIVO_TEMPLATES_LEGADO)
-            if leg:
-                templates = leg
-                modo_legado_6d = True
-                print(f"Base legada carregada de {ARQUIVO_TEMPLATES_LEGADO} | {resumo_base(templates)}")
-            else:
-                print("Nenhum dado salvo ainda. Iniciando em MODO TREINO (ESPAÇO grava cada letra).")
-        else:
+        templates, arquivos_por_letra = carregar_base_bruta(pastas_leitura, caminho_cache=cache_sig)
+        if templates:
             dt_load = time.perf_counter() - t_ini_load
-            print(f"Base World-6D carregada em {dt_load:.2f}s | {resumo_base(templates)}")
+            print(f"Base World-6D [{usuario_ativo}] carregada em {dt_load:.2f}s | {resumo_base(templates)}")
+        else:
+            print(
+                f"Nenhum dado salvo ainda para [{usuario_ativo}]. "
+                "Iniciando em MODO TREINO (ESPAÇO grava cada letra)."
+            )
 
-        modelo = ClassificadorCaneta(usar_augmentation=(not args.sem_aug and not modo_legado_6d))
+        modelo = ClassificadorCaneta(usar_augmentation=not args.sem_aug)
         info_loocv = ""
         if templates:
             t_ini_fit = time.perf_counter()
-            modelo.ajustar(templates, usar_cache=not modo_legado_6d)
+            modelo.ajustar(templates, usar_cache=True, caminho_cache=cache_dtw)
             dt_fit = time.perf_counter() - t_ini_fit
             print(f"Modelo DTW-KRR pronto em {dt_fit:.2f}s ({len(modelo.y)} sequências).")
             info_loocv = imprimir_relatorio_loocv(modelo)
@@ -130,15 +138,8 @@ def main() -> None:
         x_idx = np.arange(JANELA, dtype=float)
         recentes_gyr: deque[list[float]] = deque(maxlen=160)
 
-        if SALVAR_CSV_FLUXO:
-            nome_arquivo = f"escrita_{int(time.time())}.csv"
-            csv_file = open(nome_arquivo, "w", newline="", encoding="utf-8")
-            csv_writer = csv.writer(csv_file)
-            csv_writer.writerow(["t_s", "ax", "ay", "az", "gx", "gy", "gz"])
-
         estado = {
             "modo": "reconhecer" if templates else "treino",
-            "modo_legado_6d": modo_legado_6d,
             "letra_treino": "A",
             "gravando": False,
             "recalibrar": False,
@@ -264,13 +265,15 @@ def main() -> None:
                 if estado["modo"] == "treino":
                     qtd = len(templates.get(estado["letra_treino"], []))
                     txt_modo.set_text(
-                        f"MODO TREINO — Letra: [ {estado['letra_treino']} ] ({qtd} ex.) | A-Z muda | DEL limpa | TAB: reconhecer"
+                        f"MODO TREINO [{usuario_ativo}] — Letra: [ {estado['letra_treino']} ] ({qtd} ex.) | A-Z muda | DEL limpa | TAB: reconhecer"
                     )
                     if patch is not None:
                         patch.set_facecolor("#fef7e0")
                         patch.set_edgecolor("#f9ab00")
                 else:
-                    txt_modo.set_text("MODO RECONHECER | ESPAÇO: gravar | TAB: treinar | F2: calib | F3: LOOCV")
+                    txt_modo.set_text(
+                        f"MODO RECONHECER [{usuario_ativo}] | ESPAÇO: gravar | TAB: treinar | F2: calib | F3: LOOCV"
+                    )
                     if patch is not None:
                         patch.set_facecolor("#e6f4ea")
                         patch.set_edgecolor("#1e8e3e")
@@ -337,10 +340,10 @@ def main() -> None:
             if letra_nova is not None and sig_nova is not None:
                 modelo.adicionar_exemplo_incremental(letra_nova, sig_nova)
             else:
-                modelo.ajustar(templates, usar_cache=False)
+                modelo.ajustar(templates, usar_cache=False, caminho_cache=cache_dtw)
 
-            if not estado["modo_legado_6d"]:
-                modelo.salvar_cache(templates)
+            if cache_dtw:
+                modelo.salvar_cache(templates, caminho_cache=cache_dtw)
 
             if len(modelo.labels) >= 2:
                 acc, hits, total, _, _ = modelo.avaliar_loocv()
@@ -405,16 +408,22 @@ def main() -> None:
                     )
 
                     if estado["modo"] == "treino":
+                        if not pasta_escrita:
+                            atualizar_painel_modo(
+                                letra_grande="!",
+                                cor="#f9ab00",
+                                detalhe="Modo 'todos' é somente leitura. Rode com --usuario <nome> para gravar.",
+                            )
+                            print("Aviso: modo 'todos' não permite gravação. Escolha um usuário específico.")
+                            return
+
                         letra = estado["letra_treino"]
                         caminho_csv = salvar_bruto_letra(
-                            letra, t_arr, a_arr, g_arr, bias_g=estado["bias_g_local"], pasta=PASTA_DADOS_LETRAS
+                            letra, t_arr, a_arr, g_arr, bias_g=estado["bias_g_local"], pasta=pasta_escrita
                         )
-                        # Atualiza cache de assinaturas na próxima abertura e salva modelo incrementalmente
                         arquivos_por_letra.setdefault(letra, []).append(caminho_csv)
                         templates.setdefault(letra, []).append(assinatura)
                         estado["historico_treino"].append((letra, caminho_csv))
-                        if estado["modo_legado_6d"]:
-                            salvar_templates_json(templates, ARQUIVO_TEMPLATES_LEGADO)
 
                         reajustar_modelo(letra_nova=letra, sig_nova=assinatura)
                         qtd = len(templates[letra])
@@ -495,8 +504,6 @@ def main() -> None:
                         os.remove(caminho_csv)
                         if ultima in arquivos_por_letra and caminho_csv in arquivos_por_letra[ultima]:
                             arquivos_por_letra[ultima].remove(caminho_csv)
-                    if estado["modo_legado_6d"]:
-                        salvar_templates_json(templates, ARQUIVO_TEMPLATES_LEGADO)
                     reajustar_modelo()
                     atualizar_painel_modo(detalhe=f"Último exemplo de '{ultima}' removido.")
                     print(f"Desfeito último exemplo de '{ultima}'. {resumo_base(templates)}")
@@ -510,8 +517,6 @@ def main() -> None:
                     for p in arquivos_por_letra.pop(letra, []):
                         if os.path.exists(p):
                             os.remove(p)
-                    if estado["modo_legado_6d"]:
-                        salvar_templates_json(templates, ARQUIVO_TEMPLATES_LEGADO)
                     reajustar_modelo()
                     atualizar_painel_modo(
                         letra_grande=letra,
@@ -532,12 +537,11 @@ def main() -> None:
             elif tecla == "f4" and not estado["gravando"]:
                 templates.clear()
                 arquivos_por_letra.clear()
-                novos_t, novos_a = carregar_base_bruta(PASTA_DADOS_LETRAS)
+                novos_t, novos_a = carregar_base_bruta(pastas_leitura, caminho_cache=cache_sig)
                 templates.update(novos_t)
                 arquivos_por_letra.update(novos_a)
-                estado["modo_legado_6d"] = False
                 modelo.usar_augmentation = not args.sem_aug
-                modelo.ajustar(templates, usar_cache=True)
+                modelo.ajustar(templates, usar_cache=True, caminho_cache=cache_dtw)
                 if len(modelo.labels) >= 2:
                     acc, hits, total, _, _ = modelo.avaliar_loocv()
                     estado["info_loocv"] = f"LOOCV: {acc:.1f}% ({hits}/{total})"
@@ -546,9 +550,9 @@ def main() -> None:
                 atualizar_painel_modo(
                     letra_grande="—" if templates else estado["letra_treino"],
                     cor="#1e8e3e" if templates else "#1a73e8",
-                    detalhe=f"Base World-6D recarregada | {estado['info_loocv']}",
+                    detalhe=f"Base World-6D [{usuario_ativo}] recarregada | {estado['info_loocv']}",
                 )
-                print(f"Base World-6D recarregada. {resumo_base(templates)}")
+                print(f"Base World-6D [{usuario_ativo}] recarregada. {resumo_base(templates)}")
 
             elif estado["modo"] == "treino" and not estado["gravando"] and len(tecla) == 1 and tecla.isalnum():
                 estado["letra_treino"] = tecla.upper()
@@ -615,11 +619,6 @@ def main() -> None:
                 dados["gy"].append(am.gy - bias1)
                 dados["gz"].append(am.gz - bias2)
 
-                if csv_writer:
-                    csv_writer.writerow([
-                        f"{am.t_s:.6f}", am.ax, am.ay, am.az, am.gx, am.gy, am.gz,
-                    ])
-
             agora = time.perf_counter()
 
             # Atualiza título da janela do SO no máximo a cada 2s (custo zero no Matplotlib!)
@@ -628,7 +627,7 @@ def main() -> None:
                 if abs(hz_int - ultimo_hz_int) >= 3:
                     ts_tag = "MCU" if leitor.usa_timestamp_mcu else "PC"
                     fig.canvas.manager.set_window_title(
-                        f"Caneta IMU — Reconhecimento A-Z ({hz_int} Hz | ts:{ts_tag})"
+                        f"Caneta IMU [{usuario_ativo}] — Reconhecimento A-Z ({hz_int} Hz | ts:{ts_tag})"
                     )
                     ultimo_hz_int = hz_int
                 ultimo_win_title = agora
@@ -658,8 +657,6 @@ def main() -> None:
         pass
     finally:
         leitor.definir_callback(None)
-        if csv_file:
-            csv_file.close()
         leitor.fechar()
         plt.close("all")
 

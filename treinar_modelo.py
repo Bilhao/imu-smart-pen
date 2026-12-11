@@ -18,6 +18,7 @@ O script:
 
 from __future__ import annotations
 
+import argparse
 import os
 
 import matplotlib
@@ -26,17 +27,13 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from imu_pipeline import (
-    ARQUIVO_TEMPLATES_LEGADO,
-    PASTA_DADOS_LETRAS,
-    PASTA_MODELOS,
     PASTA_RESULTADOS,
     ClassificadorCaneta,
     carregar_base_bruta,
     carregar_csv_bruto,
-    carregar_templates_json,
     imprimir_relatorio_loocv,
+    resolver_caminhos_usuario,
     resumo_base,
-    salvar_templates_json,
 )
 
 
@@ -74,9 +71,15 @@ def auditar_csvs_brutos(arquivos_por_letra: dict[str, list[str]]) -> None:
         print()
 
 
-def salvar_matriz_confusao(labels: list[str], cm: np.ndarray, acc: float, titulo_extra: str) -> str:
+def salvar_matriz_confusao(
+    labels: list[str],
+    cm: np.ndarray,
+    acc: float,
+    titulo_extra: str,
+    nome_arquivo: str = "matriz_confusao.png",
+) -> str:
     os.makedirs(PASTA_RESULTADOS, exist_ok=True)
-    caminho = os.path.join(PASTA_RESULTADOS, "matriz_confusao.png")
+    caminho = os.path.join(PASTA_RESULTADOS, nome_arquivo)
 
     fig, ax = plt.subplots(figsize=(max(6.0, 0.75 * len(labels) + 2.0), max(5.0, 0.65 * len(labels) + 1.8)))
     im = ax.imshow(cm, cmap="Blues")
@@ -103,55 +106,56 @@ def salvar_matriz_confusao(labels: list[str], cm: np.ndarray, acc: float, titulo
 
 
 def main() -> None:
-    templates, arquivos = carregar_base_bruta(PASTA_DADOS_LETRAS)
-    usando_brutos = bool(templates)
+    parser = argparse.ArgumentParser(description="Treinamento e diagnóstico offline da Caneta IMU")
+    parser.add_argument(
+        "--usuario",
+        default="todos",
+        help="Usuário em dados/brutos/<usuario>/ (ex.: rafael, goncalo, ou 'todos')",
+    )
+    args = parser.parse_args()
 
-    if usando_brutos:
-        print(f"Carregados CSVs brutos de {PASTA_DADOS_LETRAS}")
-        print(resumo_base(templates))
-        print()
-        auditar_csvs_brutos(arquivos)
-    else:
-        print(f"Nenhum CSV bruto em {PASTA_DADOS_LETRAS}.")
-        print(f"Analisando base legada em {ARQUIVO_TEMPLATES_LEGADO}...\n")
-        templates = carregar_templates_json(ARQUIVO_TEMPLATES_LEGADO)
-        if not templates:
-            print("Nenhuma base encontrada. Rode caneta.py para gravar exemplos primeiro.")
-            return
-        print(resumo_base(templates))
+    usuario_ativo, pastas_leitura, _, cache_sig, cache_dtw = resolver_caminhos_usuario(args.usuario)
+    templates, arquivos = carregar_base_bruta(pastas_leitura, caminho_cache=cache_sig)
+    if not templates:
+        print(f"Nenhum CSV bruto encontrado para usuário '{usuario_ativo}' em {pastas_leitura}.")
+        print("Rode `python Projeto/caneta.py --usuario <nome>` para gravar exemplos primeiro.")
+        return
+    print(f"Carregados CSVs brutos [{usuario_ativo}] de {pastas_leitura}")
+    print(resumo_base(templates))
+    print()
+    auditar_csvs_brutos(arquivos)
 
     # 1. Avaliação sem augmentation (sem sobrescrever o cache principal com augmentation)
     m_sem = ClassificadorCaneta(usar_augmentation=False)
     m_sem.ajustar(templates, usar_cache=False)
-    acc_sem, hits_sem, tot_sem, cm_sem, out_sem = m_sem.avaliar_loocv()
+    acc_sem, hits_sem, tot_sem, _, _ = m_sem.avaliar_loocv()
 
-    if usando_brutos:
-        # 2. Avaliação com augmentation físico (gera/usa cache_dtw_world6d.npz)
-        m_aug = ClassificadorCaneta(usar_augmentation=True)
-        m_aug.ajustar(templates, usar_cache=True)
-        acc_aug, hits_aug, tot_aug, cm_aug, out_aug = m_aug.avaliar_loocv()
+    # 2. Avaliação com augmentation físico (usa cache isolado do usuário)
+    m_aug = ClassificadorCaneta(usar_augmentation=True)
+    m_aug.ajustar(templates, usar_cache=True, caminho_cache=cache_dtw)
+    acc_aug, hits_aug, tot_aug, cm_aug, out_aug = m_aug.avaliar_loocv()
 
-        print(f"Comparação LOOCV (sem vazamento):")
-        print(f"  World-6D sem augmentation : {hits_sem}/{tot_sem} ({acc_sem:.1f}%)")
-        print(f"  World-6D COM augmentation : {hits_aug}/{tot_aug} ({acc_aug:.1f}%)")
-        imprimir_relatorio_loocv(m_aug)
+    print(f"Comparação LOOCV [{usuario_ativo}] (sem vazamento):")
+    print(f"  World-6D sem augmentation : {hits_sem}/{tot_sem} ({acc_sem:.1f}%)")
+    print(f"  World-6D COM augmentation : {hits_aug}/{tot_aug} ({acc_aug:.1f}%)")
+    imprimir_relatorio_loocv(m_aug)
 
-        if out_aug:
-            print("Arquivos mais difíceis / possíveis gravações ruins para revisar:")
-            for letra, idx, dist in out_aug[:8]:
-                nome = os.path.basename(arquivos[letra][idx]) if idx < len(arquivos.get(letra, [])) else f"{letra}#{idx}"
-                print(f"  - {nome} (distância intra-classe = {dist:.2f})")
-            print()
+    if out_aug:
+        print("Arquivos mais difíceis / possíveis gravações ruins para revisar:")
+        for letra, idx, dist in out_aug[:8]:
+            nome = os.path.basename(arquivos[letra][idx]) if idx < len(arquivos.get(letra, [])) else f"{letra}#{idx}"
+            print(f"  - {nome} (distância intra-classe = {dist:.2f})")
+        print()
 
-        img_path = salvar_matriz_confusao(m_aug.labels, cm_aug, acc_aug, "World-6D + Augmentation")
-        out_json = os.path.join(PASTA_MODELOS, "templates_world6d.json")
-        salvar_templates_json(templates, out_json)
-        print(f"Templates World-6D exportados em: {out_json}")
-        print(f"Matriz de confusão salva em: {img_path}")
-    else:
-        imprimir_relatorio_loocv(m_sem)
-        img_path = salvar_matriz_confusao(m_sem.labels, cm_sem, acc_sem, "Legado 6D")
-        print(f"Matriz de confusão salva em: {img_path}")
+    sufixo = "" if usuario_ativo == "todos" else f"_{usuario_ativo}"
+    img_path = salvar_matriz_confusao(
+        m_aug.labels,
+        cm_aug,
+        acc_aug,
+        f"World-6D + Aug [{usuario_ativo}]",
+        nome_arquivo=f"matriz_confusao{sufixo}.png",
+    )
+    print(f"Matriz de confusão salva em: {img_path}")
 
 
 if __name__ == "__main__":

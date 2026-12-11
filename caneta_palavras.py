@@ -43,17 +43,15 @@ from matplotlib.figure import Figure
 import numpy as np
 
 from imu_pipeline import (
-    ARQUIVO_TEMPLATES_LEGADO,
     LIMIAR_CONFIANCA_DIST,
     N_PONTOS,
-    PASTA_DADOS_LETRAS,
     PASTA_MODELOS,
     AmostraIMU,
     ClassificadorCaneta,
     LeitorSerialIMU,
     carregar_base_bruta,
-    carregar_templates_json,
     preprocessar_bruto,
+    resolver_caminhos_usuario,
 )
 
 PORTA_PADRAO = "COM10"
@@ -258,13 +256,17 @@ class AplicacaoEscritaPalavras:
         g0_inicial: np.ndarray,
         bias_g_inicial: np.ndarray,
         locutor: LocutorVoz | None = None,
+        usuario_label: str = "todos",
     ) -> None:
         self.root = root
         self.leitor = leitor
         self.modelo = modelo
         self.locutor = locutor
+        self.usuario_label = usuario_label
 
-        self.root.title("Caneta Instrumentada IMU — Escrita de Palavras (Bioinstrumentação)")
+        self.root.title(
+            f"Caneta Instrumentada IMU [{usuario_label}] — Escrita de Palavras (Bioinstrumentação)"
+        )
         self.root.geometry("1380x830")
         self.root.minsize(1120, 700)
         self.root.configure(bg="#f4f6f9")
@@ -895,34 +897,40 @@ class AplicacaoEscritaPalavras:
         self.root.destroy()
 
 
-def carregar_modelo_pronto(sem_aug: bool = False) -> ClassificadorCaneta:
-    """Carrega rapidamente o modelo World-6D (usando cache em disco) ou fallback legado."""
-    templates, _ = carregar_base_bruta(PASTA_DADOS_LETRAS)
-    modo_legado = False
-    if not templates:
-        templates = carregar_templates_json(ARQUIVO_TEMPLATES_LEGADO)
-        modo_legado = True
-
-    modelo = ClassificadorCaneta(usar_augmentation=(not sem_aug and not modo_legado))
+def carregar_modelo_pronto(
+    usuario: str = "todos",
+    sem_aug: bool = False,
+) -> tuple[ClassificadorCaneta, str]:
+    """Carrega rapidamente o modelo World-6D do usuário (ou 'todos') com cache isolado em disco."""
+    usuario_ativo, pastas_leitura, _, cache_sig, cache_dtw = resolver_caminhos_usuario(usuario)
+    templates, _ = carregar_base_bruta(pastas_leitura, caminho_cache=cache_sig)
+    modelo = ClassificadorCaneta(usar_augmentation=not sem_aug)
     if templates:
-        modelo.ajustar(templates, usar_cache=not modo_legado)
-    return modelo
+        modelo.ajustar(templates, usar_cache=True, caminho_cache=cache_dtw)
+    return modelo, usuario_ativo
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Caneta IMU — Escrita de Palavras (Apresentação)")
     parser.add_argument("--porta", default=PORTA_PADRAO, help=f"Porta serial (padrão: {PORTA_PADRAO})")
     parser.add_argument("--baud", type=int, default=BAUD_PADRAO, help=f"Baud rate (padrão: {BAUD_PADRAO})")
+    parser.add_argument(
+        "--usuario",
+        default="todos",
+        help="Base de usuário em dados/brutos/<usuario>/ (ex.: rafael, goncalo, ou 'todos')",
+    )
     parser.add_argument("--sem-aug", action="store_true", help="Desativa data augmentation físico")
     parser.add_argument("--voz", choices=("raquel", "duarte"), default="raquel", help="Voz neural pt-PT (raquel ou duarte)")
     parser.add_argument("--sem-voz", action="store_true", help="Inicia com leitura em voz alta desativada")
     parser.add_argument("--offline", action="store_true", help="Abre a interface sem conectar ao Arduino")
     args = parser.parse_args()
 
-    print("Carregando modelo treinado...")
+    print(f"Carregando modelo treinado [{args.usuario}]...")
     t0 = time.perf_counter()
-    modelo = carregar_modelo_pronto(sem_aug=args.sem_aug)
-    print(f"Modelo pronto em {(time.perf_counter() - t0)*1e3:.0f} ms ({len(modelo.labels)} letras).")
+    modelo, usuario_ativo = carregar_modelo_pronto(
+        usuario=args.usuario, sem_aug=args.sem_aug
+    )
+    print(f"Modelo [{usuario_ativo}] pronto em {(time.perf_counter() - t0)*1e3:.0f} ms ({len(modelo.labels)} letras).")
 
     locutor = LocutorVoz(ativo=not args.sem_voz, chave_voz=args.voz)
     if locutor.disponivel:
@@ -943,7 +951,9 @@ def main() -> None:
             print("Aviso: sem dados na porta serial em 8s. Abrindo interface mesmo assim.")
 
     root = tk.Tk()
-    AplicacaoEscritaPalavras(root, leitor, modelo, g0, bias_g, locutor=locutor)
+    AplicacaoEscritaPalavras(
+        root, leitor, modelo, g0, bias_g, locutor=locutor, usuario_label=usuario_ativo
+    )
     root.mainloop()
 
 

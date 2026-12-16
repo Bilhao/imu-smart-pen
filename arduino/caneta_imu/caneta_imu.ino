@@ -8,14 +8,11 @@
 // Endereço I2C padrão do BMI270 no Nano 33 BLE Rev2 (0x68)
 static constexpr uint8_t BMI270_ADDR       = BMI2_I2C_PRIM_ADDR;
 static constexpr uint8_t REG_STATUS        = 0x03; // bit 7: drdy_acc, bit 6: drdy_gyr
-static constexpr uint8_t BURST_LEN         = 21;   // 0x03 até 0x17 inclusive
+static constexpr uint8_t REG_ACC_X_LSB     = 0x0C; // 0x0C..0x17: 6 eixos (12 bytes)
+static constexpr uint8_t DATA_BURST_LEN    = 12;
 static constexpr uint8_t DRDY_ACC_GYR_MASK = 0xC0;
 
-// Fatores de escala (Accel ±4g, Gyro ±2000 dps)
-static constexpr float ACC_SCALE = 4.0f / 32768.0f;
-static constexpr float GYR_SCALE = 2000.0f / 32768.0f;
-
-// Pacote binário de 18 bytes sem padding
+// Pacote binário de 18 bytes sem padding (Accel ±4g, Gyro ±2000 dps)
 struct __attribute__((packed)) ImuPacket {
   uint16_t header; // 0xAA55 para sincronismo no receptor
   uint32_t ts_us;  // micros() do cristal do MCU
@@ -76,36 +73,35 @@ static inline int16_t clampInt16(int32_t v) {
   return (int16_t)v;
 }
 
-// Lê STATUS (0x03) + AUX (0x04..0x0B) + ACC (0x0C..0x11) + GYR (0x12..0x17) em 1 burst
+// Verifica STATUS (1 byte) e, se ambos prontos, lê apenas os 12 bytes úteis (ACC + GYR)
 bool readImuBurst(int16_t &ax, int16_t &ay, int16_t &az,
                   int16_t &gx, int16_t &gy, int16_t &gz) {
   Wire1.beginTransmission(BMI270_ADDR);
   Wire1.write(REG_STATUS);
-  if (Wire1.endTransmission(false) != 0) {
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom(BMI270_ADDR, (uint8_t)1) != 1) return false;
+
+  uint8_t status = Wire1.read();
+  if ((status & DRDY_ACC_GYR_MASK) != DRDY_ACC_GYR_MASK) {
     return false;
   }
 
-  if (Wire1.requestFrom(BMI270_ADDR, BURST_LEN) != BURST_LEN) {
-    return false;
-  }
+  Wire1.beginTransmission(BMI270_ADDR);
+  Wire1.write(REG_ACC_X_LSB);
+  if (Wire1.endTransmission(false) != 0) return false;
+  if (Wire1.requestFrom(BMI270_ADDR, DATA_BURST_LEN) != DATA_BURST_LEN) return false;
 
-  uint8_t raw[BURST_LEN];
-  for (uint8_t i = 0; i < BURST_LEN; i++) {
+  uint8_t raw[DATA_BURST_LEN];
+  for (uint8_t i = 0; i < DATA_BURST_LEN; i++) {
     raw[i] = Wire1.read();
   }
 
-  // Só aceita a amostra se tanto acelerômetro quanto giroscópio estiverem prontos
-  if ((raw[0] & DRDY_ACC_GYR_MASK) != DRDY_ACC_GYR_MASK) {
-    return false;
-  }
-
-  // Offset 9 = 0x0C (ACC_X_LSB) .. Offset 20 = 0x17 (GYR_Z_MSB)
-  ax = (int16_t)((raw[10] << 8) | raw[9]);
-  ay = (int16_t)((raw[12] << 8) | raw[11]);
-  az = (int16_t)((raw[14] << 8) | raw[13]);
-  gx = (int16_t)((raw[16] << 8) | raw[15]);
-  gy = (int16_t)((raw[18] << 8) | raw[17]);
-  gz = (int16_t)((raw[20] << 8) | raw[19]);
+  ax = (int16_t)((raw[1]  << 8) | raw[0]);
+  ay = (int16_t)((raw[3]  << 8) | raw[2]);
+  az = (int16_t)((raw[5]  << 8) | raw[4]);
+  gx = (int16_t)((raw[7]  << 8) | raw[6]);
+  gy = (int16_t)((raw[9]  << 8) | raw[8]);
+  gz = (int16_t)((raw[11] << 8) | raw[10]);
 
   return true;
 }
@@ -150,8 +146,8 @@ void setup() {
 void loop() {
   static uint32_t lastSampleUs = 0;
 
-  // Evita saturar o barramento I2C antes de ~2,1 ms (período alvo = 2,5 ms)
-  if ((uint32_t)(micros() - lastSampleUs) < 2100) {
+  // Período alvo = 2500 us (400 Hz): evita polling I2C antes de 2350 us
+  if ((uint32_t)(micros() - lastSampleUs) < 2350) {
     return;
   }
 

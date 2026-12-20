@@ -1,10 +1,5 @@
-"""
-Caneta IMU — Interface de Escrita de Palavras com Leitura em Voz Alta (pt-PT Neural).
-
-Uso:
-  python Projeto/caneta_palavras.py
-  python Projeto/caneta_palavras.py --usuario rafael --porta COM10
-"""
+# App de escrita de palavras com leitura em voz alta (pt-PT).
+# Uso: python Projeto/main.py --usuario rafael
 
 from __future__ import annotations
 
@@ -39,7 +34,6 @@ from imu_pipeline import (
     resolver_caminhos_usuario,
 )
 
-PORTA_PADRAO = "COM10"
 JANELA_AMOSTRAS = 400
 TEMPO_CALIBRACAO = 1.5
 INTERVALO_UI_MS = 35
@@ -188,7 +182,7 @@ class AplicacaoEscritaPalavras:
         linha_status.pack(fill="x")
 
         self.lbl_badge = tk.Label(
-            linha_status, text="● PRONTO PARA ESCREVER", font=("Segoe UI", 10, "bold"),
+            linha_status, text="PRONTO PARA ESCREVER", font=("Segoe UI", 10, "bold"),
             fg="#137333", bg="#e6f4ea", padx=10, pady=3,
         )
         self.lbl_badge.pack(side="left")
@@ -208,13 +202,22 @@ class AplicacaoEscritaPalavras:
         )
         self.lbl_info.pack(side="right")
 
-        linha_texto = tk.Frame(painel_topo, bg="#ffffff", pady=6)
+        linha_texto = tk.Frame(painel_topo, bg="#ffffff", pady=4)
         linha_texto.pack(fill="x")
-        tk.Label(linha_texto, text="TEXTO:", font=("Segoe UI", 12, "bold"), fg="#5f6368", bg="#ffffff").pack(side="left", padx=(0, 10))
-        self.lbl_frase = tk.Label(linha_texto, text="", font=("Consolas", 24, "bold"), fg="#202124", bg="#ffffff")
-        self.lbl_frase.pack(side="left")
-        self.lbl_palavra = tk.Label(linha_texto, text="_", font=("Consolas", 26, "bold"), fg="#1a73e8", bg="#e8f0fe", padx=10, pady=2)
-        self.lbl_palavra.pack(side="left", padx=(4, 0))
+        tk.Label(linha_texto, text="TEXTO:", font=("Segoe UI", 12, "bold"), fg="#5f6368", bg="#ffffff").pack(side="left", anchor="nw", padx=(0, 10), pady=4)
+
+        scroll_texto = tk.Scrollbar(linha_texto, orient="vertical", takefocus=0)
+        scroll_texto.pack(side="right", fill="y")
+
+        self.txt_visor = tk.Text(
+            linha_texto, height=2, wrap="word", font=("Consolas", 22, "bold"),
+            fg="#202124", bg="#ffffff", relief="flat", bd=0, highlightthickness=0,
+            padx=4, pady=2, state="disabled", cursor="arrow", takefocus=0,
+            yscrollcommand=scroll_texto.set,
+        )
+        self.txt_visor.tag_configure("atual", foreground="#1a73e8", background="#e8f0fe")
+        self.txt_visor.pack(side="left", fill="x", expand=True)
+        scroll_texto.configure(command=self.txt_visor.yview)
 
         painel_botoes = tk.Frame(self.root, bg="#f4f6f9", pady=8)
         painel_botoes.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
@@ -222,11 +225,11 @@ class AplicacaoEscritaPalavras:
             painel_botoes.columnconfigure(col, weight=1)
 
         estilo_btn = dict(font=("Segoe UI", 12, "bold"), fg="#ffffff", activeforeground="#ffffff", relief="flat", padx=16, pady=11, cursor="hand2", takefocus=0)
-        self.btn_letra = tk.Button(painel_botoes, text="▶  Escrever / Avançar Letra  [ ESPAÇO ]", command=self.acao_alternar_letra, bg="#1a73e8", activebackground="#1557b0", **estilo_btn)
+        self.btn_letra = tk.Button(painel_botoes, text="Escrever / Avançar Letra  [ESPAÇO]", command=self.acao_alternar_letra, bg="#1a73e8", activebackground="#1557b0", **estilo_btn)
         self.btn_letra.grid(row=0, column=0, sticky="ew", padx=(0, 8))
 
-        tk.Button(painel_botoes, text="✓  Concluir Palavra  [ ENTER ]", command=self.acao_concluir_palavra, bg="#1e8e3e", activebackground="#137333", **estilo_btn).grid(row=0, column=1, sticky="ew", padx=8)
-        tk.Button(painel_botoes, text="↺  Refazer Última Letra  [ BACKSPACE ]", command=self.acao_refazer_letra, bg="#e37400", activebackground="#b06000", **estilo_btn).grid(row=0, column=2, sticky="ew", padx=(8, 0))
+        tk.Button(painel_botoes, text="Concluir Palavra  [ENTER]", command=self.acao_concluir_palavra, bg="#1e8e3e", activebackground="#137333", **estilo_btn).grid(row=0, column=1, sticky="ew", padx=8)
+        tk.Button(painel_botoes, text="Refazer Última Letra  [BACKSPACE]", command=self.acao_refazer_letra, bg="#e37400", activebackground="#b06000", **estilo_btn).grid(row=0, column=2, sticky="ew", padx=(8, 0))
 
         painel_centro = tk.Frame(self.root, bg="#ffffff", bd=1, relief="solid")
         painel_centro.pack(side="top", fill="both", expand=True, padx=14, pady=4)
@@ -244,19 +247,19 @@ class AplicacaoEscritaPalavras:
 
     def _configurar_graficos(self) -> None:
         self.linhas_acc = {k: self.ax_acc.plot(self._x_idx, self.dados_plot[k], label=k, lw=1.25)[0] for k in ("ax", "ay", "az")}
-        self.ax_acc.set_title("1. Acelerômetro ao Vivo (g)", fontsize=10.5, fontweight="bold")
+        self.ax_acc.set_title("1. Aceleração ao Vivo (g)", fontsize=10.5, fontweight="bold")
         self.ax_acc.set_xlim(0, JANELA_AMOSTRAS - 1)
         self.ax_acc.set_ylim(-2.5, 2.5)
-        self.ax_acc.set_ylabel("Acel. (g)")
+        self.ax_acc.set_ylabel("Aceleração (g)")
         self.ax_acc.grid(True, alpha=0.3)
         self.ax_acc.legend(loc="upper right", ncol=3, fontsize=8)
 
         self.linhas_gyr = {k: self.ax_gyr.plot(self._x_idx, self.dados_plot[k], label=k, lw=1.25)[0] for k in ("gx", "gy", "gz")}
-        self.ax_gyr.set_title("2. Giroscópio sem Bias ao Vivo (°/s)", fontsize=10.5, fontweight="bold")
+        self.ax_gyr.set_title("2. Rotação ao Vivo (deg/s)", fontsize=10.5, fontweight="bold")
         self.ax_gyr.set_xlim(0, JANELA_AMOSTRAS - 1)
         self.ax_gyr.set_ylim(-250, 250)
         self.ax_gyr.set_xlabel("Amostras recentes")
-        self.ax_gyr.set_ylabel("Vel. ang. (°/s)")
+        self.ax_gyr.set_ylabel("Vel. angular (deg/s)")
         self.ax_gyr.grid(True, alpha=0.3)
         self.ax_gyr.legend(loc="upper right", ncol=3, fontsize=8)
 
@@ -311,13 +314,13 @@ class AplicacaoEscritaPalavras:
 
     def _desenhar_paineis_vazios(self) -> None:
         self.ax_out.clear()
-        self.ax_out.set_title("3. Sinal de Saída (World-6D Filtrado)", fontsize=10.5, fontweight="bold")
-        self.ax_out.text(0.5, 0.5, "Sinal condicionado da letra aparecerá aqui.", ha="center", va="center", color="#5f6368", transform=self.ax_out.transAxes)
+        self.ax_out.set_title("3. Sinal Filtrado da Letra", fontsize=10.5, fontweight="bold")
+        self.ax_out.text(0.5, 0.5, "O sinal processado da letra aparecerá aqui.", ha="center", va="center", color="#5f6368", transform=self.ax_out.transAxes)
         self.ax_out.set_xticks([])
         self.ax_out.set_yticks([])
 
         self.ax_cls.clear()
-        self.ax_cls.set_title("4. Classificação (DTW-KRR)", fontsize=10.5, fontweight="bold")
+        self.ax_cls.set_title("4. Letra Reconhecida", fontsize=10.5, fontweight="bold")
         self.ax_cls.text(0.5, 0.5, "[ESPAÇO] grava letra | [ENTER] conclui palavra | [BACKSPACE] refaz", ha="center", va="center", color="#5f6368", transform=self.ax_cls.transAxes)
         self.ax_cls.set_xticks([])
         self.ax_cls.set_yticks([])
@@ -330,10 +333,10 @@ class AplicacaoEscritaPalavras:
             self.ax_out.plot(t_norm, assinatura[:, c], color=cor, ls="--", lw=1.1, label=nome)
         for c, (cor, nome) in enumerate(zip(("#1a73e8", "#d93025", "#1e8e3e"), ("gx_w", "gy_w", "gz_w"))):
             self.ax_out.plot(t_norm, assinatura[:, 3 + c], color=cor, lw=1.6, label=nome)
-        self.ax_out.set_title(f"3. Sinal de Saída — '{letra}' ({dur:.2f}s, {n_pts} pts)", fontsize=10.2, fontweight="bold")
+        self.ax_out.set_title(f"3. Sinal Filtrado — '{letra}' ({dur:.2f}s)", fontsize=10.2, fontweight="bold")
         self.ax_out.set_xlim(0.0, 1.0)
-        self.ax_out.set_xlabel("Tempo normalizado [0 → 1]")
-        self.ax_out.set_ylabel("RMS norm.")
+        self.ax_out.set_xlabel("Tempo normalizado (0 a 1)")
+        self.ax_out.set_ylabel("Amplitude norm.")
         self.ax_out.grid(True, alpha=0.3)
         self.ax_out.legend(loc="upper right", ncol=3, fontsize=7.5)
         self._precisa_full_draw = True
@@ -348,7 +351,7 @@ class AplicacaoEscritaPalavras:
         barras = self.ax_cls.barh(letras, probs, color=["#bdc1c6"] * (len(top) - 1) + [cor], height=0.58)
         self.ax_cls.set_xlim(0, 145)
         self.ax_cls.set_xlabel("Confiança (%)")
-        self.ax_cls.set_title(f"4. Classificação: '{letra}' ({conf:.1f}% | d={dist:.2f})", fontsize=10.2, fontweight="bold", color=cor)
+        self.ax_cls.set_title(f"4. Letra: '{letra}' ({conf:.1f}%)", fontsize=10.2, fontweight="bold", color=cor)
         self.ax_cls.grid(True, axis="x", alpha=0.3)
         for barra, p, d in zip(barras, probs, dists):
             self.ax_cls.text(min(p + 2.0, 102.0), barra.get_y() + barra.get_height() / 2, f"{p:.0f}% (d={d:.2f})", va="center", fontsize=8.8)
@@ -357,17 +360,22 @@ class AplicacaoEscritaPalavras:
 
     def _atualizar_visor_texto(self) -> None:
         frase = " ".join(self.palavras_concluidas)
-        self.lbl_frase.configure(text=(frase + " ") if frase else "")
-        atual = "".join(self.palavra_atual)
-        self.lbl_palavra.configure(text=atual + ("●" if self.gravando else "_"))
+        atual = "".join(self.palavra_atual) + ("*" if self.gravando else "_")
+        self.txt_visor.configure(state="normal")
+        self.txt_visor.delete("1.0", "end")
+        if frase:
+            self.txt_visor.insert("end", frase + " ")
+        self.txt_visor.insert("end", f" {atual} ", "atual")
+        self.txt_visor.see("end")
+        self.txt_visor.configure(state="disabled")
 
     def _definir_status(self, texto: str, fg: str, bg: str) -> None:
         self.lbl_badge.configure(text=texto, fg=fg, bg=bg)
 
     def _texto_botao_voz(self) -> str:
         if not self.locutor.disponivel:
-            return "🔇 Voz indisponível"
-        return "🔊 Voz pt-PT (F6)" if self.locutor.ativo else "🔇 Voz muda (F6)"
+            return "Voz indisponível"
+        return "Voz pt-PT (F6)" if self.locutor.ativo else "Voz muda (F6)"
 
     def acao_alternar_letra(self) -> None:
         if not self.gravando:
@@ -375,18 +383,18 @@ class AplicacaoEscritaPalavras:
             with self._seg_lock:
                 self._seg_t, self._seg_a, self._seg_g = [], [], []
                 self.gravando = True
-            self.btn_letra.configure(text="■  Finalizar Letra  [ ESPAÇO ]", bg="#d93025", activebackground="#a50e0e")
-            self._definir_status("● GRAVANDO LETRA... aperte ESPAÇO ao terminar", "#c5221f", "#fce8e6")
+            self.btn_letra.configure(text="Finalizar Letra  [ESPAÇO]", bg="#d93025", activebackground="#a50e0e")
+            self._definir_status("GRAVANDO LETRA... carregue ESPAÇO ao terminar", "#c5221f", "#fce8e6")
             self._atualizar_visor_texto()
             return
 
         with self._seg_lock:
             self.gravando = False
             seg_t, seg_a, seg_g = list(self._seg_t), list(self._seg_a), list(self._seg_g)
-        self.btn_letra.configure(text="▶  Escrever / Avançar Letra  [ ESPAÇO ]", bg="#1a73e8", activebackground="#1557b0")
+        self.btn_letra.configure(text="Escrever / Avançar Letra  [ESPAÇO]", bg="#1a73e8", activebackground="#1557b0")
 
         if len(seg_t) < 16 or not self.modelo.labels:
-            msg = "⚠ Modelo vazio" if not self.modelo.labels else f"⚠ Captura muito curta ({len(seg_t)} pts)"
+            msg = "Modelo vazio" if not self.modelo.labels else f"Captura muito curta ({len(seg_t)} pts)"
             self._definir_status(msg, "#b06000", "#fef7e0")
             self._atualizar_visor_texto()
             return
@@ -402,9 +410,9 @@ class AplicacaoEscritaPalavras:
         self._desenhar_classificacao(letra, conf, ranking, dist)
 
         if dist > LIMIAR_CONFIANCA_DIST and conf < 40.0:
-            self._definir_status(f"⚠ Baixa confiança em '{letra}' ({conf:.0f}%) — BACKSPACE refaz", "#b06000", "#fef7e0")
+            self._definir_status(f"Baixa confiança em '{letra}' ({conf:.0f}%) — BACKSPACE refaz", "#b06000", "#fef7e0")
         else:
-            self._definir_status(f"✓ Letra '{letra}' ({conf:.1f}%) — ESPAÇO próxima | ENTER conclui", "#137333", "#e6f4ea")
+            self._definir_status(f"Letra '{letra}' ({conf:.1f}%) — ESPAÇO próxima | ENTER conclui", "#137333", "#e6f4ea")
 
     def acao_concluir_palavra(self) -> None:
         if self.gravando:
@@ -417,7 +425,7 @@ class AplicacaoEscritaPalavras:
         self.palavra_atual.clear()
         self._atualizar_visor_texto()
         self.locutor.falar(palavra)
-        self._definir_status(f"🔊 Palavra '{palavra}' concluída", "#137333", "#e6f4ea")
+        self._definir_status(f"Palavra '{palavra}' concluída", "#137333", "#e6f4ea")
 
     def acao_refazer_letra(self) -> None:
         if self.gravando:
@@ -425,10 +433,10 @@ class AplicacaoEscritaPalavras:
             return
         if self.palavra_atual:
             removida = self.palavra_atual.pop()
-            self._definir_status(f"↺ Letra '{removida}' removida", "#b06000", "#fef7e0")
+            self._definir_status(f"Letra '{removida}' removida", "#b06000", "#fef7e0")
         elif self.palavras_concluidas:
             self.palavra_atual = list(self.palavras_concluidas.pop())
-            self._definir_status("↺ Última palavra reaberta", "#b06000", "#fef7e0")
+            self._definir_status("Última palavra reaberta", "#b06000", "#fef7e0")
         self._atualizar_visor_texto()
 
     def acao_cancelar_captura(self) -> None:
@@ -436,7 +444,7 @@ class AplicacaoEscritaPalavras:
             with self._seg_lock:
                 self.gravando = False
                 self._seg_t.clear(); self._seg_a.clear(); self._seg_g.clear()
-            self.btn_letra.configure(text="▶  Escrever / Avançar Letra  [ ESPAÇO ]", bg="#1a73e8", activebackground="#1557b0")
+            self.btn_letra.configure(text="Escrever / Avançar Letra  [ESPAÇO]", bg="#1a73e8", activebackground="#1557b0")
             self._atualizar_visor_texto()
             self._definir_status("Captura cancelada", "#5f6368", "#f1f3f4")
 
@@ -445,7 +453,7 @@ class AplicacaoEscritaPalavras:
         frase = " ".join(partes)
         if frase:
             self.locutor.falar(frase)
-            self._definir_status(f"🔊 Lendo: '{frase}'", "#1a73e8", "#e8f0fe")
+            self._definir_status(f"Lendo: '{frase}'", "#1a73e8", "#e8f0fe")
 
     def acao_alternar_voz(self) -> None:
         if not self.locutor.disponivel:
@@ -467,7 +475,7 @@ class AplicacaoEscritaPalavras:
         self._definir_status("Calibrando IMU (mantenha parada)...", "#b06000", "#fef7e0")
         self.root.update_idletasks()
         self.g0, self.bias_g, fs = self.leitor.calibrar(TEMPO_CALIBRACAO)
-        self._definir_status(f"✓ Recalibrado (~{fs:.0f} Hz)", "#137333", "#e6f4ea")
+        self._definir_status(f"Recalibrado (~{fs:.0f} Hz)", "#137333", "#e6f4ea")
 
     def _loop_interface(self) -> None:
         lote = self.leitor.drenar()
@@ -504,7 +512,6 @@ class AplicacaoEscritaPalavras:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Caneta IMU — Escrita de Palavras")
     parser.add_argument("--usuario", default="todos", help="Usuário em dados/brutos/<usuario>/ (ou 'todos')")
-    parser.add_argument("--porta", default=PORTA_PADRAO, help=f"Porta serial (padrão: {PORTA_PADRAO})")
     args = parser.parse_args()
 
     usuario_ativo, pastas_leitura, _, cache_sig, cache_dtw = resolver_caminhos_usuario(args.usuario)
@@ -516,9 +523,9 @@ def main() -> None:
     print(f"Modelo [{usuario_ativo}] pronto em {(time.perf_counter() - t0) * 1e3:.0f} ms ({len(modelo.labels)} letras).")
 
     locutor = LocutorVoz()
-    leitor = LeitorSerialIMU(args.porta)
+    leitor = LeitorSerialIMU()
     leitor.iniciar()
-    print(f"Conectando em {args.porta}... mantenha a caneta PARADA ({TEMPO_CALIBRACAO:.1f}s)...")
+    print(f"Conectando em {leitor.porta}... mantenha a caneta PARADA ({TEMPO_CALIBRACAO:.1f}s)...")
     if leitor.aguardar_primeira_amostra(timeout=8.0):
         g0, bias_g, fs_cal = leitor.calibrar(TEMPO_CALIBRACAO)
         print(f"Calibração OK (~{fs_cal:.0f} Hz) | bias_g={np.round(bias_g, 2)} dps")

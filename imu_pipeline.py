@@ -1,6 +1,4 @@
-"""
-Núcleo de aquisição serial (400 Hz binário), pré-processamento World-6D e classificação DTW-KRR.
-"""
+# Funções de aquisição serial, pré-processamento World-6D e classificador DTW-KRR.
 
 from __future__ import annotations
 
@@ -12,6 +10,7 @@ import struct
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable
 
@@ -20,8 +19,10 @@ from scipy.signal import butter, filtfilt
 
 try:
     import serial
+    from serial.tools import list_ports
 except ImportError:
     serial = None
+    list_ports = None
 
 
 # Caminhos padrão relativos à pasta Projeto/
@@ -119,9 +120,7 @@ def desativar_atalhos_matplotlib(mpl) -> None:
             mpl.rcParams[k] = []
 
 
-# =============================================================================
-# Aquisição Serial em Thread Dedicada (Protocolo Binário 18 bytes)
-# =============================================================================
+# Aquisição serial em thread separada (pacote binário 18 bytes)
 
 @dataclass
 class AmostraIMU:
@@ -134,13 +133,23 @@ class AmostraIMU:
     gz: float
 
 
-class LeitorSerialIMU:
-    """Lê pacotes binários 0xAA55 (18 bytes) da placa em thread dedicada sem travar a UI."""
+def detectar_porta_arduino() -> str:
+    portas = list(list_ports.comports())
+    if not portas:
+        raise RuntimeError("Nenhuma porta serial encontrada. Ligue o Arduino ao PC.")
+    for p in portas:
+        desc = (p.description or "").lower()
+        if p.vid == 0x2341 or "arduino" in desc or "usb serial" in desc:
+            return p.device
+    return portas[0].device
 
-    def __init__(self, porta: str, baud: int = 115200, max_buffer: int = 4000) -> None:
+
+class LeitorSerialIMU:
+    def __init__(self, porta: str | None = None, baud: int = 115200, max_buffer: int = 4000) -> None:
         if serial is None:
             raise RuntimeError("pyserial não instalado.")
-        self._ser = serial.Serial(porta, baud, timeout=0.05)
+        self.porta = porta or detectar_porta_arduino()
+        self._ser = serial.Serial(self.porta, baud, timeout=0.05)
         self._lock = threading.Lock()
         self._fila: deque[AmostraIMU] = deque(maxlen=max_buffer)
         self._stop_evt = threading.Event()
@@ -280,9 +289,7 @@ class LeitorSerialIMU:
                 time.sleep(0.01)
 
 
-# =============================================================================
-# Fusão Sensorial (Mahony) e Pré-Processamento World-6D
-# =============================================================================
+# Fusão sensorial (Mahony) e pré-processamento World-6D
 
 def _quat_mul(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
     w1, x1, y1, z1 = q1
@@ -471,12 +478,7 @@ def gerar_augmentations_assinatura(
 
 
 def preparar_canais_dtw(assinatura: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Separa a assinatura World-6D em 3 representações independentes com rampa temporal (0.85 -> 1.15):
-      - `acc`  (48, 3): aceleração linear no referencial do mundo
-      - `gyr`  (48, 3): velocidade angular no referencial do mundo
-      - `dgyr` (48, 3): derivada do giroscópio dω/du normalizada (Derivative DTW)
-    """
+    # Separa em acc, gyr e derivada do giroscópio com rampa temporal (0.85 -> 1.15)
     u = np.linspace(0.0, 1.0, len(assinatura))
     rampa = ((2.0 - RAMPA_FIM_TRACO) + 2.0 * (RAMPA_FIM_TRACO - 1.0) * u)[:, None]
     dg = np.gradient(assinatura[:, 3:6], axis=0)
@@ -484,9 +486,7 @@ def preparar_canais_dtw(assinatura: np.ndarray) -> tuple[np.ndarray, np.ndarray,
     return assinatura[:, 0:3] * rampa, assinatura[:, 3:6] * rampa, dg * rampa
 
 
-# =============================================================================
-# DTW Vetorizado (BLAS float32) e Classificador DTW-KRR Balanceado
-# =============================================================================
+# DTW vetorizado (antidiagonais + float32) e classificador DTW-KRR
 
 _DIAG_PLAN_CACHE: dict[tuple[int, int, int], list[tuple[int, int, np.ndarray]]] = {}
 
@@ -546,13 +546,7 @@ def dtw_lote(seq_ref: np.ndarray, seqs_arr: np.ndarray, banda: int = BANDA_DTW) 
 
 
 class ClassificadorCaneta:
-    """
-    Classificador Multi-Kernel DTW-KRR com distâncias separadas por sensor:
-      - `D_acc`:  DTW da aceleração linear (World-3D)
-      - `D_gyr`:  DTW da velocidade angular (World-3D)
-      - `D_dgyr`: DTW da aceleração angular dω/du (Derivative DTW)
-    Cada canal alinha-se de forma independente e contribui com peso próprio no kernel RBF.
-    """
+    # Multi-Kernel DTW-KRR com distâncias separadas: D_acc, D_gyr e D_dgyr
 
     def __init__(self, usar_augmentation: bool = True) -> None:
         self.usar_augmentation = usar_augmentation
@@ -616,10 +610,13 @@ class ClassificadorCaneta:
         else:
             self.W_alpha = np.empty((0, 0), dtype=float)
 
-    def _fingerprint_templates(self, templates: dict[str, list[np.ndarray]]) -> str:
+    def _fingerprint_templates(self, templates: dict[str, list[np.ndarray]], aplicar_aug: bool | None = None) -> str:
+        if aplicar_aug is None:
+            total_reais = sum(len(v) for v in templates.values())
+            aplicar_aug = self.usar_augmentation and total_reais < 400
         h = hashlib.sha256()
         cfg = (
-            f"{VERSAO_CACHE_DTW}|aug={self.usar_augmentation}|rf={RAMPA_FIM_TRACO}"
+            f"{VERSAO_CACHE_DTW}|aug={aplicar_aug}|rf={RAMPA_FIM_TRACO}"
             f"|eb={PESO_ALINHAMENTO_DIRETO}|b={BANDA_DTW}"
         )
         h.update(cfg.encode("utf-8"))
@@ -657,10 +654,24 @@ class ClassificadorCaneta:
     def _matriz_dtw(seqs_arr: np.ndarray) -> np.ndarray:
         m = len(seqs_arr)
         D = np.zeros((m, m), dtype=float)
-        for i in range(m - 1):
-            dists = dtw_lote(seqs_arr[i], seqs_arr[i + 1 :])
-            D[i, i + 1 :] = dists
-            D[i + 1 :, i] = dists
+        if m < 2:
+            return D
+        if m < 150:
+            for i in range(m - 1):
+                dists = dtw_lote(seqs_arr[i], seqs_arr[i + 1 :])
+                D[i, i + 1 :] = dists
+                D[i + 1 :, i] = dists
+            return D
+
+        # NumPy liberta o GIL em matmul/sqrt/minimum/take: paraleliza linhas entre núcleos
+        def _calc_linha(i: int) -> tuple[int, np.ndarray]:
+            return i, dtw_lote(seqs_arr[i], seqs_arr[i + 1 :])
+
+        n_workers = min(os.cpu_count() or 4, 8)
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            for i, dists in pool.map(_calc_linha, range(m - 1)):
+                D[i, i + 1 :] = dists
+                D[i + 1 :, i] = dists
         return D
 
     def ajustar(
@@ -681,7 +692,10 @@ class ClassificadorCaneta:
             self.W_alpha = np.empty((0, 0), dtype=float)
             return
 
-        fp = self._fingerprint_templates(templates) if usar_cache and caminho_cache else ""
+        total_reais = sum(len(templates[k]) for k in self.labels)
+        aplicar_aug = self.usar_augmentation and total_reais < 400
+
+        fp = self._fingerprint_templates(templates, aplicar_aug) if usar_cache and caminho_cache else ""
         if usar_cache and caminho_cache and os.path.exists(caminho_cache):
             try:
                 with np.load(caminho_cache, allow_pickle=False) as z:
@@ -709,7 +723,7 @@ class ClassificadorCaneta:
                 sid = self._prox_source_id
                 self._prox_source_id += 1
                 cands = [(seq, True)]
-                if self.usar_augmentation:
+                if aplicar_aug:
                     cands.extend((aug, False) for aug in gerar_augmentations_assinatura(seq))
                 for s_cand, is_r in cands:
                     ca, cg, cd = preparar_canais_dtw(s_cand)
@@ -871,9 +885,7 @@ class ClassificadorCaneta:
         return acc, acertos, total_eval, cm, outliers
 
 
-# =============================================================================
-# Persistência de CSVs Brutos e Relatórios
-# =============================================================================
+# Leitura/escrita de CSVs brutos e impressão de métricas
 
 def salvar_bruto_letra(
     letra: str,
@@ -1011,7 +1023,7 @@ def imprimir_relatorio_loocv(modelo: ClassificadorCaneta) -> str:
     if len(modelo.labels) < 2:
         return ""
     acc, hits, total, cm, outliers = modelo.avaliar_loocv()
-    print(f"\n=== Validação Cruzada (LOOCV sem vazamento): {hits}/{total} ({acc:.1f}%) ===")
+    print(f"\nLOOCV (sem vazamento): {hits}/{total} ({acc:.1f}%)")
     print("Matriz de confusão (linhas=real, colunas=previsto):", modelo.labels)
     for i, lbl in enumerate(modelo.labels):
         row_sum = int(np.sum(cm[i]))

@@ -1,10 +1,5 @@
-"""
-Treinamento e Diagnóstico Offline da Caneta IMU.
-
-Uso:
-  python Projeto/treinar_modelo.py
-  python Projeto/treinar_modelo.py --usuario goncalo
-"""
+# Avaliação offline: auditoria dos CSVs, LOOCV por sensor e matriz de confusão.
+# Uso: python Projeto/treinar_modelo.py --usuario goncalo
 
 from __future__ import annotations
 
@@ -43,7 +38,7 @@ def auditar_csvs(arquivos_por_letra: dict[str, list[str]]) -> None:
                 alertas.append(f"{os.path.basename(p)} ({fs:.0f} Hz, {gaps} buracos >20ms)")
 
     if fs_list:
-        print("=== Auditoria de Aquisição ===")
+        print("Auditoria de aquisição:")
         print(f"  Arquivos: {len(fs_list)} | Taxa média: {np.mean(fs_list):.1f} Hz (min {np.min(fs_list):.0f}) | Duração média: {np.mean(dur_list):.2f}s")
         if alertas:
             print(f"  Atenção ({len(alertas)} arquivos): " + ", ".join(alertas[:6]))

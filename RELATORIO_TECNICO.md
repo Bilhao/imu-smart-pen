@@ -38,8 +38,8 @@ flowchart TB
     end
 
     subgraph UI["5. Aplicações & Saída"]
-        D4 --> E1["caneta.py\nTreino + LOOCV + Blitting"]
-        D4 --> E2["caneta_palavras.py\nEscrita de Palavras + 4 Gráficos"]
+        D4 --> E1["treino.py\nTreino + LOOCV + Blitting"]
+        D4 --> E2["main.py\nEscrita de Palavras + 4 Gráficos"]
         E2 --> E3["LocutorVoz (edge-tts)\nVoz Neural pt-PT + Cache MP3"]
     end
 ```
@@ -50,8 +50,8 @@ flowchart TB
 | :--- | :--- |
 | `arduino/caneta_imu/caneta_imu.ino` | Firmware embarcado no nRF52840 (Nano 33 BLE Rev2): configura o BMI270 a `400 Hz`, calibra o *bias* inicial do giroscópio, lê acelerômetro e giroscópio por *burst* I²C otimizado e transmite pacotes binários de `18 bytes`. |
 | `imu_pipeline.py` | **Núcleo do sistema:** thread de aquisição binária sem perdas, condicionamento de sinal (`200 Hz` + Butterworth `18 Hz` + Mahony), *data augmentation* físico por rotação, motor DTW vetorizado em BLAS, classificador *Multi-Kernel KRR*, LOOCV analítico de Schur/Woodbury, gestão multi-utilizador e caches `.npz`. |
-| `caneta.py` | **Aplicação de treino e teste de letras:** captura manual por `ESPAÇO`, gráficos ao vivo com *Blitting*, gravação dos CSVs brutos em `dados/brutos/<usuario>/letras/`, atualização incremental $O(M)$ e validação LOOCV em tempo real. |
-| `caneta_palavras.py` | **Aplicação principal de apresentação:** escrita de palavras completas letra a letra, 4 gráficos científicos simultâneos (acelerômetro bruto, giroscópio compensado, assinatura `World-6D` filtrada e ranking DTW-KRR) e leitura em voz alta neural `pt-PT`. |
+| `treino.py` | **Aplicação de treino e teste de letras:** captura manual por `ESPAÇO`, gráficos ao vivo com *Blitting*, gravação dos CSVs brutos em `dados/brutos/<usuario>/letras/`, atualização incremental $O(M)$ e validação LOOCV em tempo real. |
+| `main.py` | **Aplicação principal de apresentação:** escrita de palavras completas letra a letra, 4 gráficos científicos simultâneos (acelerômetro bruto, giroscópio compensado, assinatura `World-6D` filtrada e ranking DTW-KRR) e leitura em voz alta neural `pt-PT`. |
 | `treinar_modelo.py` | **Auditoria e avaliação offline:** verifica taxa real e buracos temporais nos CSVs, executa ablação por sensor (`D_acc`, `D_gyr`, `D_dgyr`, fusão), imprime matriz de confusão e exporta gráficos PNG em `resultados/`. |
 | `registrar_sinal.py` | **Gravador de laboratório:** regista sinais brutos contínuos com marcas de evento (`AR`, `PAPEL`, `TOQUE`) para caracterização metrológica. |
 
@@ -222,7 +222,7 @@ Com 26–29 letras e *augmentation* `5×`, a base combinada atinge **$M = 1640$ 
    - Na programação dinâmica, todas as células na mesma antidiagonal $s = i + j$ são independentes entre si e são atualizadas em paralelo por *slices* contíguos vetorizados em todos os $B$ templates simultaneamente.
    - **Resultado:** classificar 1 letra contra `865` sequências (`goncalo`) demora apenas **`~78 ms`**.
 2. **Atualização Incremental $O(M)$ no Treino ao Vivo (`adicionar_exemplo_incremental`):**
-   - Ao gravar 1 nova letra no `caneta.py`, apenas as 5 novas linhas/colunas de `D_acc`, `D_gyr` e `D_dgyr` são calculadas (`~0,6 s`) em vez de reconstruir toda a matriz $O(M^2)$.
+   - Ao gravar 1 nova letra no `treino.py`, apenas as 5 novas linhas/colunas de `D_acc`, `D_gyr` e `D_dgyr` são calculadas (`~0,6 s`) em vez de reconstruir toda a matriz $O(M^2)$.
 3. **LOOCV Analítico em Bloco — Complemento de Schur / Woodbury (`avaliar_loocv`):**
    - Para avaliar a acurácia real **sem vazamento**, cada exemplo real $i$ tem de ser removido juntamente com as suas 4 cópias rodadas (bloco $S$ de tamanho $|S| = 5$). Re-resolver o sistema $M \times M$ para cada exemplo demoraria dezenas de segundos.
    - Invertendo $A = KW + \lambda I$ **uma única vez** ($B = A^{-1}$, $\alpha_{\text{full}} = B Y$), forçar $\alpha_S = 0$ reduz-se exatamente a um sistema minúsculo $5 \times 5$ por exemplo:
@@ -234,7 +234,7 @@ Com 26–29 letras e *augmentation* `5×`, a base combinada atinge **$M = 1640$ 
 
 ---
 
-## 6. Interface de Escrita de Palavras e Síntese de Voz Neural (`caneta_palavras.py`)
+## 6. Interface de Escrita de Palavras e Síntese de Voz Neural (`main.py`)
 
 A aplicação de demonstração (`Tkinter` + `FigureCanvasTkAgg`) reúne toda a cadeia de bioinstrumentação num único ecrã:
 - **Visor superior:** frase concluída + palavra atual em destaque + estado do sensor (`Hz` ao vivo) + botão de voz.
@@ -255,26 +255,33 @@ A aplicação de demonstração (`Tkinter` + `FigureCanvasTkAgg`) reúne toda a 
 
 Todos os resultados abaixo foram medidos sobre os dados reais recolhidos com a caneta (`~345 Hz` via protocolo binário `0xAA55`) usando **LOOCV estritamente sem vazamento** (*Leave-One-Real-Sample-Out*, excluindo sempre as 4 rotações sintéticas da amostra testada).
 
-### 7.1. Ablação por Canal de Sensor e Evolução de Desempenho
+### 7.1. Ablação por Canal de Sensor nos 4 Utilizadores (`640` Gravações Reais)
 
-| Base de Dados | Exemplos (Classes) | `D_acc` (Acel.) | `D_gyr` (Giro.) | `D_dgyr` (Deriv. Giro) | DTW Único (Antes) | **Multi-Kernel (Atual)** | Ganho |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`goncalo`** | 173 (`A–Z` + `1, 2, Ç`) | 85,5% (`148/173`) | 91,9% (`159/173`) | 94,8% (`164/173`) | 94,8% (`164/173`) | **96,0%** (`166/173`) | **`+1,2%`** |
-| **`maria`** | 155 (`A–Z`) | 65,2% (`101/155`) | 93,5% (`145/155`) | 94,8% (`147/155`) | 93,5% (`145/155`) | **94,8%** (`147/155`) | **`+1,3%`** |
-| **`todos`** *(Gonçalo + Maria)* | 328 (`29 classes`) | 73,8% (`242/328`) | 87,2% (`286/328`) | 92,1% (`302/328`) | 90,9% (`298/328`) | **94,5%** (`310/328`) | **`+3,6%`** |
+| Base de Dados | Exemplos (Classes) | `D_acc` (Acel.) | `D_gyr` (Giro.) | `D_dgyr` (Deriv. Giro) | **Multi-Kernel (Atual)** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`rafael`** | 156 (`A–Z`, `330,4 Hz`) | 73,1% (`114/156`) | **98,1%** (`153/156`) | 95,5% (`149/156`) | **98,7%** (`154/156`) |
+| **`rodrigo`** | 156 (`A–Z`, `329,3 Hz`) | 82,7% (`129/156`) | **96,8%** (`151/156`) | 91,7% (`143/156`) | **97,4%** (`152/156`) |
+| **`goncalo`** | 173 (`A–Z` + `1, 2, Ç`) | 85,5% (`148/173`) | 91,9% (`159/173`) | **94,8%** (`164/173`) | **96,0%** (`166/173`) |
+| **`maria`** | 155 (`A–Z`) | 65,2% (`101/155`) | 93,5% (`145/155`) | **94,8%** (`147/155`) | **94,8%** (`147/155`) |
+| **`todos`** *(4 utilizadores juntos)* | **640** (`29 classes`, `336,5 Hz`) | 65,8% (`421/640`) | 80,0% (`512/640`) | 86,1% (`551/640`) | **94,8%** (`607/640`) |
 
-- **No Gonçalo (`96,0%`):** **25 das 29 classes atingiram `100,0%` de acerto** (`1, 2, A–H, J–N, Q–V, X–Z, Ç`). Os 7 erros totais concentram-se em apenas 4 letras (`I→J: 2`, `O→U: 2`, `P→D: 2`, `W→N: 1`).
-- **Na Maria (`94,8%`):** **21 das 26 letras atingiram `100,0%` de acerto** (incluindo `D, P, O, I, J, W, N` todos a `100%`). Os 8 erros totais vêm sobretudo de 2 letras ruidosas (`G→O/Q: 3`, `U→I: 2`, além de `F→K: 1`, `K→F: 1`, `S→J: 1`).
-- **Na base combinada `todos` (`94,5%`):** a separação dos canais corrigiu **`+12` letras** face ao DTW único (`298/328 → 310/328`).
+- **No Rafael (`98,7%`):** **24 das 26 letras a `100,0%`** (apenas 2 erros isolados: `D→P` e `R→B`), com **zero buracos > 20 ms** em todos os 156 ficheiros.
+- **No Rodrigo (`97,4%`):** **23 das 26 letras a `100,0%`** (apenas 4 erros: `D→P: 2`, `C→S: 1`, `L→R: 1`), também com **zero buracos > 20 ms** nos 156 ficheiros.
+- **No Gonçalo (`96,0%`):** **25 das 29 classes a `100,0%`** (`1, 2, A–H, J–N, Q–V, X–Z, Ç`).
+- **Na Maria (`94,8%`):** **21 das 26 letras a `100,0%`** (incluindo `D, P, O, I, J, W, N`).
+- **Na base combinada `todos` (`94,8%` em `640` exemplos):** enquanto os canais isolados caem ao juntar 4 pessoas (`D_acc = 65,8%`, `D_gyr = 80,0%`, `D_dgyr = 86,1%`), a fusão *Multi-Kernel* mantém **`94,8%`** (`+8,7%` acima do melhor canal isolado!).
 
-### 7.2. Generalização Entre Utilizadores (*Writer-Dependent* vs. *Writer-Independent*)
+### 7.2. Matriz *Cross-User* `4 × 4` (*Writer-Dependent* vs. *Writer-Independent*, `A–Z`)
 
-| Protocolo de Teste (`A–Z`) | Treino | Teste | Acurácia | Interpretação Biomecânica |
-| :--- | :--- | :--- | :---: | :--- |
-| **Writer-Independent (0-shot)** | `goncalo` (156) | `maria` (155) | **40,6%** (`63/155`) | Diferenças na ordem/sentido dos traços (ex.: sentido de rotação em `O`/`G`, sequência de hastes) invertem o sinal do giroscópio entre pessoas. |
-| **Writer-Independent (0-shot)** | `maria` (155) | `goncalo` (156) | **37,8%** (`59/156`) | Confirma simetria do fenómeno entre utilizadores distintos. |
-| **Multi-Utilizador Combinado** | `todos` (LOOCV) | `todos` (328) | **94,5%** (`310/328`) | O classificador não-paramétrico DTW-KRR acomoda naturalmente estilos distintos de múltiplos utilizadores na mesma base. |
-| **Writer-Dependent (Calibrado)** | Próprio (~6 ex./letra) | Próprio (LOOCV) | **94,8% – 96,0%** | Análogo à calibração individual de próteses mioelétricas (EMG) em Engenharia Biomédica: poucos minutos de calibração atingem desempenho clínico/prático ótimo. |
+| Treino \ Teste | `goncalo` | `maria` | `rafael` | `rodrigo` |
+| :--- | :---: | :---: | :---: | :---: |
+| **`goncalo`** | **94,9%** *(LOOCV)* | 45,2% | 25,6% | 19,9% |
+| **`maria`** | 41,0% | **94,8%** *(LOOCV)* | 14,7% | 25,0% |
+| **`rafael`** | 28,2% | 15,5% | **98,7%** *(LOOCV)* | 12,8% |
+| **`rodrigo`** | 31,4% | 32,9% | 19,9% | **97,4%** *(LOOCV)* |
+
+- **Média intra-sujeito (*Writer-Dependent*):** **`96,5%`** (`94,8% – 98,7%`).
+- **Média *zero-shot* entre utilizadores (*Writer-Independent*):** **`26,8%`** (`12,8% – 45,2%`), provando que cada pessoa escreve com ordem/sentido de traços e pega distintos (o que inverte sinais do giroscópio), enquanto o modelo multi-utilizador combinado (`todos`) acomoda os 4 estilos simultaneamente com **`94,8%`**.
 
 ### 7.3. Resumo Metrológico e de Desempenho Computacional
 
@@ -289,16 +296,16 @@ Todos os resultados abaixo foram medidos sobre os dados reais recolhidos com a c
 | Taxa de atualização gráfica (Blitting) | `25–28 FPS` (`~6 ms/quadro`) |
 
 ### 7.4. Figuras Geradas para Relatório e Slides (`Projeto/resultados/`)
-- **Importância dos sensores:** `importancia_sensores.png`, `importancia_sensores_goncalo.png`, `importancia_sensores_maria.png`.
-- **Matrizes de confusão:** `matriz_confusao.png`, `matriz_confusao_goncalo.png`, `matriz_confusao_maria.png`.
+- **Importância dos sensores:** `importancia_sensores.png`, `importancia_sensores_rafael.png`, `importancia_sensores_rodrigo.png`, `importancia_sensores_goncalo.png`, `importancia_sensores_maria.png`.
+- **Matrizes de confusão:** `matriz_confusao.png`, `matriz_confusao_rafael.png`, `matriz_confusao_rodrigo.png`, `matriz_confusao_goncalo.png`, `matriz_confusao_maria.png`.
 
 ---
 
 ## 8. Limitações Conhecidas e Próximas Etapas
 
-1. **Fechar a base dos 3 utilizadores (`rafael`):** regravar o firmware atualizado (`caneta_imu.ino` a `400 Hz`) na placa e recolher `~6–8` amostras por letra em `dados/brutos/rafael/letras/` (`python Projeto/caneta.py --usuario rafael`), além de decidir se as 3 classes extras do Gonçalo (`1`, `2`, `Ç`) permanecem ou são removidas para uniformizar `A–Z`.
-2. **Revisão cirúrgica de outliers:** os ficheiros mais distantes já sinalizados por `treinar_modelo.py` (`G_001/G_003/G_006` e `U_001/U_002` na Maria; `I_002/I_003` no Gonçalo) podem ser regravados para empurrar ambas as bases acima de `97%`.
-3. **Métricas de usabilidade em tempo real (`caneta_palavras.py`):** contabilizar automaticamente **palavras por minuto (WPM)**, **tempo médio por letra** e **taxa de correção (`BACKSPACE`)** durante sessões de escrita de frases para a secção de validação com utilizadores.
+1. **Uniformização opcional de `goncalo`:** decidir se as 3 classes extras (`1`, `2`, `Ç`) permanecem ou são removidas para manter apenas `A–Z` nos 4 utilizadores.
+2. **Revisão cirúrgica de outliers:** os ficheiros mais distantes já sinalizados por `treinar_modelo.py` (`G_001/G_003/G_006` na Maria; `I_002/I_003` no Gonçalo; `D_001/R_002` no Rafael; `C_001/D_005` no Rodrigo) podem ser regravados se quiserem empurrar ainda mais a precisão.
+3. **Métricas de usabilidade em tempo real (`main.py`):** contabilizar automaticamente **palavras por minuto (WPM)**, **tempo médio por letra** e **taxa de correção (`BACKSPACE`)** durante sessões de escrita de frases para a secção de validação com utilizadores.
 4. **Segmentação automática futura (trabalho futuro):** substituir a tecla `ESPAÇO` por deteção automática de contacto no papel (via energia de alta frequência do acelerômetro ou micro-interruptor piezoelétrico na ponta da caneta).
 
 ---
@@ -307,11 +314,11 @@ Todos os resultados abaixo foram medidos sobre os dados reais recolhidos com a c
 
 ```powershell
 # 1. Treinar / gravar amostras de um utilizador (ESPAÇO grava, TAB reconhece)
-python Projeto\caneta.py --usuario rafael --porta COM10
+python Projeto\treino.py --usuario rafael
 
 # 2. Demonstração de escrita de palavras com voz neural pt-PT
-python Projeto\caneta_palavras.py --usuario goncalo --porta COM10
-python Projeto\caneta_palavras.py --usuario todos --porta COM10
+python Projeto\main.py --usuario goncalo
+python Projeto\main.py --usuario todos
 
 # 3. Auditoria de amostragem, LOOCV, gráficos de sensores e matriz de confusão
 python Projeto\treinar_modelo.py --usuario goncalo

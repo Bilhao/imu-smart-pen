@@ -1,13 +1,8 @@
-"""
-Gravador de Sinais Brutos IMU (Laboratório) — captura bruta a 400 Hz com marcas manuais.
-
-Uso:
-  python Projeto/registrar_sinal.py --porta COM10
-"""
+# Gravador auxiliar de sinais brutos IMU com marcas manuais (AR / PAPEL / TOQUE).
+# Uso: python Projeto/registrar_sinal.py
 
 from __future__ import annotations
 
-import argparse
 import csv
 import glob
 import os
@@ -23,7 +18,6 @@ from imu_pipeline import PASTA_DADOS_BRUTOS, AmostraIMU, LeitorSerialIMU, desati
 
 desativar_atalhos_matplotlib(mpl)
 
-PORTA_PADRAO = "COM10"
 JANELA = 800
 FPS_PLOT = 30.0
 PASTA_SAIDA = PASTA_DADOS_BRUTOS
@@ -49,16 +43,12 @@ def salvar_csv(caminho: str, linhas: list[tuple[float, float, float, float, floa
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Gravador de sinais brutos IMU")
-    parser.add_argument("--porta", default=PORTA_PADRAO)
-    args = parser.parse_args()
-
     os.makedirs(PASTA_SAIDA, exist_ok=True)
-    leitor = LeitorSerialIMU(args.porta)
+    leitor = LeitorSerialIMU()
     leitor.iniciar()
 
     try:
-        print(f"Conectando em {args.porta}...")
+        print(f"Conectando em {leitor.porta}...")
         leitor.aguardar_primeira_amostra(timeout=8.0)
         leitor.limpar_buffers()
 
@@ -91,7 +81,7 @@ def main() -> None:
         def atualizar_titulo(extra: str = "") -> None:
             hz = leitor.taxa_hz_estimada
             if estado["gravando"]:
-                status, cor = f"● GRAVANDO [{estado['rotulo']}] ({hz:.0f} Hz) — ESPAÇO salva | ENTER marca | ESC cancela", "#c5221f"
+                status, cor = f"GRAVANDO [{estado['rotulo']}] ({hz:.0f} Hz) — ESPAÇO salva | ENTER marca | ESC cancela", "#c5221f"
             else:
                 status, cor = f"PRONTO [{estado['rotulo']}] ({hz:.0f} Hz) | ESPAÇO: gravar | A-Z | F1:AR F2:PAPEL F3:TOQUE", "#1a73e8"
             ax1.set_title(status + (f"  |  {extra}" if extra else ""), color=cor, fontsize=9.5)
